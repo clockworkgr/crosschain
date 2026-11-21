@@ -1,11 +1,11 @@
 # 15. The tests
 
 `npm test` runs `vitest run` (the `test` script in `package.json`) over every file matching
-`test/**/*.test.ts`: thirty-three files, 335 cases, about 12,000 lines counting the shared harness
+`test/**/*.test.ts`: thirty-three files, 337 cases, about 12,000 lines counting the shared harness
 in `test/helpers.ts` and the setup file. The whole suite takes about two minutes under the
 default ML-DSA-44 keys; nearly all of that time is the network scenarios, which run real
 consensus timers. The same suite runs
-on the chain's other signature scheme with `CHAIN_SCHEME=secp256k1 npm test` (334 passing and
+on the chain's other signature scheme with `CHAIN_SCHEME=secp256k1 npm test` (336 passing and
 one skipped, the case that is about ML-DSA signing): every testnet and application genesis the
 suites build names the scheme `DEFAULT_SCHEME` resolves to ([chapter 2](02-crypto.md)), and
 every key is derived with it. It also runs with the object database's accelerators turned off
@@ -2330,7 +2330,7 @@ fails the test at the prevote of round 3: the guard refuses to sign it.
 
 ### test/faults.test.ts
 
-Thirteen tests on the evidence that is not two votes of the height a node is in, on the votes one peer may have verified, and on a validator whose signing is held
+Fourteen tests on the evidence that is not two votes of the height a node is in, on the votes one peer may have verified, and on a validator whose signing is held
 ([03](03-types.md), [04](04-consensus.md)). The helpers sign votes, proposal heads and whole
 proposals with one of four fixed keys. `equal` is a set of the four with power 1 each, and
 `pre(i, round, hash, polRound)` a prevote of the validator at index `i` of it for height 7.
@@ -2470,6 +2470,17 @@ height was committed in round 5. The same validator's other precommit for round 
 of a double sign at height 1, round 5; its other precommit for round 7 is nothing, since that
 round was not kept. With the bound taken from the node's own round alone, round 5 is dropped
 and the test fails.
+
+**`it('hands a peer that connects what its proposers signed, the newest height first and no more than the peer verifies at a time')`**.
+Two halves. The machine is synced past a height 1 that was committed in round 69 and given the
+proposers' heads for all seventy of its rounds; `messagesForPeer().pastHeads` holds the first
+`MAX_HEADS_VERIFYING` (64) of them and no more. Then a chain of one validator runs to height 4,
+and a bare `Network` with its own node key connects to it and records every `proposalHead` it
+is sent. Up to the head of height 1 they come newest height first, one for each height that was
+over, and each carries the hash of the block the chain has at that height under a signature of
+the validator that verifies. With the loop over `pastHeads` taken out of the node's `onPeer`
+handler nothing arrives and the test times out; the case in the long head test above feeds one
+machine's heads to another by hand and would not notice.
 
 **`it('takes no evidence into the pool that is larger than a block gives it, or beyond the bytes that may wait')`**.
 A pool whose `maxRecordBytes` is the size of a duplicate-proposal record refuses a false
@@ -2883,13 +2894,21 @@ node sets `maxEvidenceAgeMs: 0n` for exactly this reason.
 
 ### test/review3.test.ts
 
-Twelve regressions for the findings of the review of the paging and scheme commits: the memory
+Thirteen regressions for the findings of the review of the paging and scheme commits, and for one rule added since: the memory
 guard, the node and the signature schemes. They are listed here by group and title, without
 the walk-through the other suites have. `the signature cache`: "keeps a block result the same
 when shedding clears the cache while the block verifies" and "holds a bounded number of
 signatures however many valid variants of one body arrive". `the heap limit`: "is the one Node
 applies: the command line over NODE_OPTIONS, quoted options, either spelling" and "set by the
-operator in any spelling keeps `start` from putting its own over it". `a node at the critical
+operator in any spelling keeps `start` from putting its own over it". `the arena of a node`:
+"is held to what the machine has beside a full heap, a slab at least, unless the operator says
+or the sample does not" (`arenaRoom` on samples of 1 and 2 GiB machines, with a heap limit above
+the machine's memory, with no figure for the machine and with a `heapCeiling` above the limit;
+`physicalMemory` with a control group's limit below the machine's, at 0 and above it; then three nodes that build their own
+`CoreApp`, one sized by its sample to 256 MiB, one told 32 MiB, one whose sample says nothing
+and is unbounded, each read back from `node.arenaLimit` and from the database's `memory()`, and
+a fourth whose sample changes after it was made and whose figure does not).
+`a node at the critical
 level`: "tells a listener added after its first sample the level it is already at" and "stops
 its RPC server even while a client holds a request open". `a mempool paused while transactions
 are being checked`: "refuses the checks that finish after the pause, without pooling,

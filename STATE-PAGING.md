@@ -163,10 +163,22 @@ Section 2 put "cold slabs" second in the eviction order, released by the guard a
 That was never built, and what is built has a different trigger. The arena's slabs are
 `ArrayBuffer`s, which V8 allocates outside its heap. The guard takes its levels from the
 heap used against the heap limit (7), so it does not see the slabs, and releasing them
-would not lower the figure it acts on. The arena is therefore bounded by a byte budget the
-operator sets, not by the guard: `arenaBytes` in the database's options, `start --arena
-<MiB>` on the command line (a whole number, at least 16). It is unbounded by default, and
-then every committed encoding stays in the arena as in 3.1.
+would not lower the figure it acts on. The arena is therefore bounded by a byte budget
+set when the state is opened, not by the guard: `arenaBytes` in the database's options,
+`start --arena <MiB>` on the command line (a whole number, at least 16). A database is
+unbounded by default, and then every committed encoding stays in the arena as in 3.1. A
+node that is told nothing takes the budget from the machine (`arenaRoom` in
+`src/node/memory.ts`): its memory, or its control group's limit where that is less, less
+the most the heap may take and 256 MiB for what else is held outside the heap (the chunk
+cache of 7, keys, the store's and the network's buffers), and 16 MiB at least. The most
+the heap may take is V8's whole limit (`heapCeiling` in a sample): under
+`--max-old-space-size` that is the old generation's limit and the young generation's
+reserve, 192 MiB with the 64 MiB semi-spaces `start` asks for, which the guard's levels
+leave out. It is the figure to plan with, not the heap in use, because the heap may fill
+to it and the slabs must still fit then; so the budget is a reservation, and a node whose
+heap stays far below its limit may read objects from the store with memory unused, which
+a larger `--arena` or a smaller `--heap` answers. Under `start`'s default heap of three
+quarters of memory it is a quarter of memory less 448 MiB.
 
 As built (`src/db/arena.ts`, `src/db/index.ts`, `src/db/database.ts`):
 
@@ -1267,8 +1279,8 @@ decision is made before anything is built (`openObjectDatabase` in `src/app/core
   node runs on the fallbacks, and `rebuildWhatFits` rebuilds them at `ok` if room appears
   (7).
 
-The objects themselves are still loaded into the arena, outside the heap, unless
-`--arena` bounds it (3.4).
+The objects themselves are still loaded into the arena, outside the heap, up to its
+budget: `--arena`'s, or the one the node takes from the machine (3.4).
 
 Measured on the 191,896-account state (596 MiB of heap resident, 258 MiB to open with
 the Merkle trees and the window in memory), a single validator under a full feed of
@@ -1303,7 +1315,7 @@ it keeps, which the guard's first sample took for a full heap at 208 MiB (211 of
 | parameter | default |
 |---|---|
 | hotObjects | unbounded; the guard caps it at 100,000 (`warn`) and 10,000 (`pressure`) |
-| arenaBytes | unbounded; `start --arena <MiB>` sets it (at least 16); needs an object store, never releases the current slab |
+| arenaBytes | unbounded in a database; in a node the machine's memory less the heap at its largest and 256 MiB, 16 MiB at least, unless `start --arena <MiB>` sets it (at least 16); needs an object store, never releases the current slab |
 | mempool limit | 10,000 transactions and 64 MiB of them; the guard admits up to all of it at `ok`, half at `warn`, a tenth at `pressure`, none at `critical` |
 | index trees | `indexTrees: 'store'` (the default): never built, read from LMDB, not counted as waiting to be rebuilt; `indexTrees: 'memory'`: resident when they fit at opening, dropped from `warn` on, rebuilt at `ok` after the wait below when they fit |
 | history window in memory | the configured retention (100 versions), or `retain.memoryVersions` of it when set; 2 from `warn` on (`Node.HISTORY_WHEN_PAGED`), let grow back at `ok` once both tiers are resident and what it held fits |

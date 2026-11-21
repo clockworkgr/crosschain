@@ -1642,7 +1642,9 @@ before the guard's first sample.
 
 The arena's budget. The encoded objects are in the arena, outside the heap, where the guard
 does not see them; `start --arena <MiB>` bounds it and leaves the rest in the store
-(STATE-PAGING.md section 3.4). The same node for three minutes under a heap 2.5 times the
+(STATE-PAGING.md section 3.4). (Since these runs a node told nothing takes a bound from the
+machine's memory; on the machine they were made on it is far above what the arena grew to, so
+"no budget" below reads the same.) The same node for three minutes under a heap 2.5 times the
 state, with no budget, 32 MiB and 16 MiB, and then at half the resident heap as well, from this
 batch:
 

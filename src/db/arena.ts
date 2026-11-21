@@ -29,7 +29,8 @@
  * are now only in the store. Which slab goes is CLOCK again, a bit per slab
  * set by every read: a slab nothing has read since the last pass goes first.
  * The slabs are ArrayBuffers, outside V8's heap, so the limit is the owner's
- * to set in bytes; the memory guard, which watches the heap, does not see them.
+ * to set in bytes; the memory guard, which watches the heap, does not see them,
+ * and a node takes the limit from the machine's memory instead (memory.ts).
  */
 export const HEADER = 10;
 const FIRST_SLAB = 256 * 1024;
@@ -85,6 +86,8 @@ export class Arena {
   private readonly spare: number[] = [];
   private current = -1;
   private created = 0;
+  /** Bytes of the slabs held, kept as they come and go so that shrink() within its limit costs nothing. */
+  private capacity = 0;
   /** Bytes alloc() wrote since the last maintain(), compaction's own copies not counted: what the root's block wrote. */
   private written = 0;
   private readonly owner: ArenaOwner;
@@ -112,6 +115,7 @@ export class Arena {
     // The first slab is small so a tiny database costs little; each next doubles up to the maximum.
     const size = Math.max(need, Math.min(MAX_SLAB, FIRST_SLAB * 2 ** this.created));
     this.created++;
+    this.capacity += size;
     const slot = this.spare.pop();
     if (slot !== undefined) {
       const s = this.slabs[slot]!;
@@ -139,6 +143,7 @@ export class Arena {
   private release(slot: number): number {
     const slab = this.slabs[slot]!;
     const size = slab.buf!.length;
+    this.capacity -= size;
     slab.buf = null;
     slab.used = 0;
     slab.dead = 0;
@@ -243,8 +248,8 @@ export class Arena {
    * enough. Returns the bytes released.
    */
   shrink(limit: number): number {
-    let capacity = 0;
-    for (const s of this.slabs) if (s.buf) capacity += s.buf.length;
+    if (this.capacity <= limit) return 0;
+    let capacity = this.capacity;
     let released = 0;
     for (let pass = 0; pass < 2 && capacity > limit; pass++) {
       for (let s = 0; s < this.slabs.length && capacity > limit; s++) {

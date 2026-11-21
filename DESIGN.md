@@ -631,7 +631,8 @@ a node still build the trees unless told otherwise.
 
 Two things are decided outside the guard's levels. The arena's slabs are `ArrayBuffer`s
 outside V8's heap, which the guard does not see, so the arena is bounded by a byte budget
-the operator sets (`start --arena <MiB>`; section 6), not by a level. And a tier that does
+fixed when the state is opened (`start --arena <MiB>`, or what the machine's memory leaves
+beside the heap; section 6), not by a level. And a tier that does
 not fit the heap would take it past the limit while the store is opened, before the guard's
 first sample, so under a heap limit the node tells the application how much room there is
 (`heapRoom`: half the limit, `Node.OPEN_FILL`, less the old generation's heap in use) and `openObjectDatabase` estimates
@@ -812,7 +813,8 @@ ids make adding one unusually easy.
   undone costs no arena traffic. The budget is unbounded by default, so a node with
   memory to spare keeps every object decoded and runs nearly as before; the memory guard caps
   it (section 4). Given a byte limit (`arenaBytes`, the CLI's `start --arena <MiB>`;
-  unbounded by default) the arena is itself a cache over the objects in the `app` store
+  unbounded in a database by default, and in a node what the machine's memory leaves
+  beside the heap at its largest and 256 MiB held back, 16 MiB at least) the arena is itself a cache over the objects in the `app` store
   (`STATE-PAGING.md` section 3.4): once the application has written a root, whole slabs
   beyond the limit are released, those nothing has read since the last pass first (a
   CLOCK bit per slab) and never the current one; each live object of a released slab is
@@ -1261,7 +1263,7 @@ whose set does not hash to the header's set hash is passed over without a charge
 
 ## 10. Implementation status (2026-11-20)
 
-Everything above is implemented in TypeScript under `src/`. 335 tests in 33 files
+Everything above is implemented in TypeScript under `src/`. 337 tests in 33 files
 pass, and the whole suite passes under either signature scheme
 (`CHAIN_SCHEME=secp256k1 npm test`; one ML-DSA-only case is skipped there) and with
 either tier of state paging dropped from the start (`INDEX_TREES=0`, `TREES=0`, or
@@ -1466,7 +1468,8 @@ Known simplifications, all deliberate and all revisitable:
   have aged out of the window (100 blocks by default); an object of a type without one is still proven. The recent transaction ids
   cost what their live window holds and the dials shed it like the rest: a window of
   96,000 ids takes 10 MiB of heap and 21 MiB of array buffers with every dial down and
-  the arena held to 16 MiB by hand (`start --arena`; the guard does not bound it),
+  the arena held to 16 MiB by hand (`start --arena`; on a machine with memory to spare
+  the node's own bound is far above that),
   the same after four million transactions as after half a million. (Until 2026-11-20 the
   per-instance tables began at instance zero and the dropped trees' chunk cache kept the
   chunks the ids had left empty: 13 to 26 bytes for every transaction ever applied, and up
@@ -1479,9 +1482,16 @@ Known simplifications, all deliberate and all revisitable:
 - ArrayBuffers (ML-DSA keys, stored bytes, the arena's slabs) live outside the V8 heap and
   outside the memory guard's fraction; a machine that runs out of physical memory for them
   meets the operating system's killer, not V8's limit. The guard reports `arrayBuffers` and
-  `rss` beside the heap figures but acts on the heap alone. The arena's share of them can
-  be bounded by hand (`start --arena <MiB>`); nothing bounds it automatically, and the
-  current slab (16 MiB at most) always stays.
+  `rss` beside the heap figures but acts on the heap alone. The arena's share of them, the
+  one that grows with the state, is bounded when the node opens its state: by
+  `start --arena <MiB>`, or else by what the machine's memory (its control group's limit
+  where that is less) leaves beside the heap at its largest (the limit with the young
+  generation's reserve) and 256 MiB held back for the rest, 16 MiB at least. That is a
+  figure taken once, from the limit of the heap and not from what the process holds, so a
+  node whose heap stays far below its limit may read objects from the store with memory
+  unused: nothing watches the array buffers as the guard watches the
+  heap, what is held outside the heap beside the arena is allowed for and not measured,
+  and the current slab (16 MiB at most) always stays.
 - What the memory guard can drop saves about half of the resident heap, not more: with
   the cache capped and both tiers dropped the database runs on 57% of it in the current
   mode table, on a state with a full history window, and on 40 to 50% in an earlier

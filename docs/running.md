@@ -17,7 +17,7 @@ the subject of the [tutorial](tutorial/00-overview.md); design decisions are in
 ```sh
 git clone <this repository> crosschain && cd crosschain
 npm install
-npm test                 # 335 tests, about two minutes
+npm test                 # 337 tests, about two minutes
 CHAIN_SCHEME=secp256k1 npm test   # the same suite on secp256k1 keys (one ML-DSA-only case is skipped)
 INDEX_TREES=0 npm test   # the same suite with every index B+ tree dropped from the start: lookups and scans through the store
 TREES=0 npm test         # and with every Merkle tree dropped: roots and proofs from the stored chunks and nodes; the two combine
@@ -107,8 +107,9 @@ no flag, which is what it means to V8, the last flag deciding as V8 has it: with
 `NODE_OPTIONS` or among `node`'s own arguments `start` wraps itself and sets its limit as usual
 (the limit it passes to its child follows the arguments it was started with, and so decides). A
 node that runs with no limit in effect takes its levels from the limit V8 chose. `--arena <MiB>` (a whole number, at
-least 16) bounds the encoded objects the database keeps in memory outside the heap; without it
-all of them are kept, and with it the rest are read from the store (section 12). The node then reads `config.json` and the `genesis.json` in the parent directory, opens
+least 16) bounds the encoded objects the database keeps in memory outside the heap, the rest being
+read from the store (section 12); without it the bound is what the machine's memory leaves
+beside the heap at its largest and 256 MiB, 16 MiB at least. Both figures, the default heap and this one, count a control group's memory limit as the machine's where it is less. The node then reads `config.json` and the `genesis.json` in the parent directory, opens
 LMDB under `nodeN/data/lmdb` (the application state comes back from the store with its indices
 and trees, every tree node, leaf and index entry checked against the objects, and with the
 window of past heights from the history records, the line `loaded application state` saying
@@ -197,7 +198,7 @@ account.
 | command | what it does |
 |---|---|
 | `init [dir=./testnet] [validators=4] [basePort=26656] [--scheme ml-dsa-44\|secp256k1] [--max-block-bytes <n>]` | writes a genesis, a keystore and one directory per validator, every key of the named scheme, ML-DSA-44 when absent; `--max-block-bytes` sets the chain's block size in the genesis, 65,536 to 16,777,216, 4 MiB when absent (section 3.1) |
-| `start <nodeDir> [--heap <MiB>] [--arena <MiB>]` | runs a node with its RPC under a heap limit of three quarters of memory, or the given size in MiB (section 3.2); stops cleanly with exit code 3 when the heap nears the limit. `--arena` bounds the encoded objects kept in memory outside the heap (at least 16 MiB; all of them by default), the rest being read from the store (section 12) |
+| `start <nodeDir> [--heap <MiB>] [--arena <MiB>]` | runs a node with its RPC under a heap limit of three quarters of memory, or the given size in MiB (section 3.2); stops cleanly with exit code 3 when the heap nears the limit. `--arena` bounds the encoded objects kept in memory outside the heap (at least 16 MiB; by default what the machine's memory leaves beside the heap limit and 256 MiB), the rest being read from the store (section 12) |
 | `join <dir> <nodeN> <seedAddr> <trustHeight> <trustHash> [basePort=26700]` | writes a directory for a node that joins by state sync from a header the operator trusts (section 9); refuses to touch a directory that already has a `config.json` |
 | `keys list` | names, schemes and addresses in the keystore (`--keystore <path>`, default `./keystore.json`, for every `keys` command) |
 | `keys add <name> [--scheme ml-dsa-44\|secp256k1]` | generates a key under that name, of the given scheme (ML-DSA-44 when absent); it must be the chain's, which `status` reports |
@@ -457,7 +458,7 @@ mixes them with requests is answered for the requests alone. `GET /health` answe
 
 | method | parameters | result | costly |
 |---|---|---|---|
-| `status` | | chain id, protocol version, `signatureScheme` (`ml-dsa-44` or `secp256k1`), latest height, hash, time and app hash, `catchingUp`, `lowestHeight` kept, `joinedAt` (state sync; forgotten at a restart), peer count, this node's validator address, `memory` (`level`, `shedding`, and in bytes `heapUsed`, `heapLimit`, `heapTotal`, `arrayBuffers`, `external`, `rss` and, under a heap limit as `start` sets one, `heapOld`, the old generation's use, which is the figure the level is taken from; and `database`, the object database's own figures: `arena` with its `slabs` and, in bytes, their `capacity`, the `used` bytes written into them and the `dead` ones among those; `arenaLimit`, the most bytes the slabs may take (`start --arena`), `null` while unbounded, and `storedObjects`, how many objects have their bytes only in the store because of it; `objects`, `resident` while every decoded object is kept or `capped` under the guard's cap, with `hotObjects` and `hotLimit` for the decoded objects cached and the cap, `null` while unbounded; `historyBytes` for the past values the provable window keeps; `history`, `resident` while the whole window of past versions is kept in memory or `trimmed` while the guard has cut it, with `historyWindow`, how many past versions are kept in memory just now, and `lowestVersion`, the oldest height that can be proven, which trimming does not change because older heights are read from the store's history records; `indexTrees`, `resident`, `dropped` or `partial` (dropped for some types; `dropped` from the start unless `indexTrees` in `config.json` is `memory`), and `trees`, `resident` or `dropped`, for the secondary indices' B+ trees and the Merkle trees; `treeChunks` and `treeChunkLimit` for the dense tree chunks cached while the trees are dropped and how many may be (4,096); and `hotHits`, `hotMisses`, `chunkHits` and `chunkMisses`, the reads the decoded-object cache and the chunk cache answered and the reads that went to the arena or the store, from which the hit rates follow; `database` is `null` for an application other than the core one), `gc` (`available`; the collections V8 ran since start as `collections`, `minor`, `major`, `incremental`, their pauses as `totalMs`, `maxMs`, `lastMs`; the `scheduledMinor` and `scheduledMajor` ones the node asked for), `rpcVersion` | |
+| `status` | | chain id, protocol version, `signatureScheme` (`ml-dsa-44` or `secp256k1`), latest height, hash, time and app hash, `catchingUp`, `lowestHeight` kept, `joinedAt` (state sync; forgotten at a restart), peer count, this node's validator address, `memory` (`level`, `shedding`, and in bytes `heapUsed`, `heapLimit`, `heapTotal`, `arrayBuffers`, `external`, `rss`, `physical`, the memory the process may use at all, and, under a heap limit as `start` sets one, `heapOld`, the old generation's use, which is the figure the level is taken from, and `heapCeiling`, the limit with the young generation's reserve, which is what the arena is sized beside; and `database`, the object database's own figures: `arena` with its `slabs` and, in bytes, their `capacity`, the `used` bytes written into them and the `dead` ones among those; `arenaLimit`, the most bytes the slabs may take (`start --arena`, or what the node took from the machine's memory; `null` when unbounded, as under an application handed to the node), and `storedObjects`, how many objects have their bytes only in the store because of it; `objects`, `resident` while every decoded object is kept or `capped` under the guard's cap, with `hotObjects` and `hotLimit` for the decoded objects cached and the cap, `null` while unbounded; `historyBytes` for the past values the provable window keeps; `history`, `resident` while the whole window of past versions is kept in memory or `trimmed` while the guard has cut it, with `historyWindow`, how many past versions are kept in memory just now, and `lowestVersion`, the oldest height that can be proven, which trimming does not change because older heights are read from the store's history records; `indexTrees`, `resident`, `dropped` or `partial` (dropped for some types; `dropped` from the start unless `indexTrees` in `config.json` is `memory`), and `trees`, `resident` or `dropped`, for the secondary indices' B+ trees and the Merkle trees; `treeChunks` and `treeChunkLimit` for the dense tree chunks cached while the trees are dropped and how many may be (4,096); and `hotHits`, `hotMisses`, `chunkHits` and `chunkMisses`, the reads the decoded-object cache and the chunk cache answered and the reads that went to the arena or the store, from which the hit rates follow; `database` is `null` for an application other than the core one), `gc` (`available`; the collections V8 ran since start as `collections`, `minor`, `major`, `incremental`, their pauses as `totalMs`, `maxMs`, `lastMs`; the `scheduledMinor` and `scheduledMajor` ones the node asked for), `rpcVersion` | |
 | `genesis` | | the genesis document (without any application state file path) | |
 | `header` | `height?` | the header; below the lowest block, one the node keeps alone when it has it (section 9) | |
 | `block` | `height?` | header, transactions (hex), last commit, evidence, commit | yes |
@@ -937,14 +938,22 @@ node's answer, unproven.
   outside the guard's fraction, so a machine that runs out of physical memory for them meets
   the operating system's killer, not the guard; `status` reports `arrayBuffers` and `rss`
   beside the heap figures. The arena, the encoded bytes of every object, is the part of them
-  that grows with the state, and since the guard does not see it, it is bounded by hand:
-  `start --arena <MiB>` (at least 16) holds its slabs within that many MiB. After each commit
+  that grows with the state, and since the guard does not see it, it is bounded when the node
+  starts: `start --arena <MiB>` (at least 16) holds its slabs within that many MiB, and without
+  it the node takes the machine's memory (its control group's limit where that is less), less
+  the most the heap may take (the limit and, under `start`, the 192 MiB V8 reserves for the young
+  generation beside it) and 256 MiB for the rest it holds outside the heap, 16 MiB at least. With
+  the default heap of three quarters of memory that is a quarter of memory less 448 MiB: 1,600 MiB
+  on a machine of 8 GiB, 64 MiB on one of 2 GiB and the 16 MiB on one of 1 GiB. It is a
+  reservation against the heap the node was allowed, not against the heap it uses: a node whose
+  heap stays far below its limit can be reading objects from the store with memory unused, and
+  the answer is a larger `--arena` or a smaller `--heap`. After each commit
   the slabs beyond the limit are released whole, those nothing has read since the last pass
   first and never the one being filled, and an object whose slab was released is read from the
   store (one LMDB read and a decode) when it is not among the decoded objects cached; it is
   kept in the arena again when it is next written. At startup, objects beyond the limit are
   left in the store instead of being loaded. `status` shows the limit and how many objects are
-  only in the store (`arenaLimit`, `storedObjects`). Without `--arena` nothing is released. Measured on a 192,000-account secp256k1 state (docs/benchmarks.md section 4.13), a budget of 32 MiB cost no throughput (1,692 transfers a second against 1,694 without one) and one of 16 MiB read 7% lower (1,577), which is inside what two runs differ by, and 16 MiB, a quarter of what the arena otherwise grew to, saved 48 MiB of array buffers; it matters more for an ML-DSA-44 state, whose keys are most of the arena.
+  only in the store (`arenaLimit`, `storedObjects`). While the arena stays within the limit nothing is released. Measured on a 192,000-account secp256k1 state (docs/benchmarks.md section 4.13), a budget of 32 MiB cost no throughput (1,692 transfers a second against 1,694 without one) and one of 16 MiB read 7% lower (1,577), which is inside what two runs differ by, and 16 MiB, a quarter of what the arena otherwise grew to, saved 48 MiB of array buffers; it matters more for an ML-DSA-44 state, whose keys are most of the arena.
   Collections are scheduled as well: right after every commit, the
   idle moment before the next proposal, a minor collection runs, and a major one is started
   once the heap has grown by 256 MiB or a tenth of the limit since the last; the status line

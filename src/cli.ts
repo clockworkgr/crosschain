@@ -12,7 +12,8 @@
  *       otherwise) with collections scheduled after commits; stops cleanly when the
  *       heap nears the limit, with exit code 3. A stored state too large for the heap
  *       is opened paged. --arena bounds the encoded objects kept in memory outside the
- *       heap (all of them by default); the rest are read from the store.
+ *       heap (by default what the machine's memory leaves beside the heap limit and a
+ *       reserve of 256 MiB, 16 MiB at least); the rest are read from the store.
  *       Runs that node with its RPC on the p2p port plus one.
  *
  * Every other command takes a target: a node directory (its RPC URL and the
@@ -45,7 +46,6 @@
  * Operation fees are filled in from the chain's schedule (FEES.md) before signing.
  */
 import { spawn } from 'node:child_process';
-import { totalmem } from 'node:os';
 import { schemeName, schemeTag, type SchemeTag } from './crypto/keys.ts';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -65,7 +65,7 @@ import { keyProofFromBytes } from './db/proof.ts';
 import { LightClient } from './light/client.ts';
 import { RpcProvider } from './light/rpc-provider.ts';
 import { Node } from './node/node.ts';
-import { heapInUse, heapLimitFlag } from './node/memory.ts';
+import { heapInUse, heapLimitFlag, physicalMemory } from './node/memory.ts';
 import { TcpTransport } from './p2p/tcp.ts';
 import { RpcClient } from './rpc/client.ts';
 import { commitFromJson, headerFromJson, txQueryFromJson } from './rpc/json.ts';
@@ -199,7 +199,7 @@ function startUnderHeapLimit(): boolean {
   // A limit the operator set, on the command line or in NODE_OPTIONS and in any spelling V8 takes, is left alone: the
   // child's own flag would override it.
   if (heapLimitFlag() !== null || process.env.CROSSCHAIN_CHILD) return false;
-  const heapMb = flags.has('heap') ? Number(flags.get('heap')) : Math.floor((totalmem() / 2 ** 20) * 0.75);
+  const heapMb = flags.has('heap') ? Number(flags.get('heap')) : Math.floor((physicalMemory() / 2 ** 20) * 0.75);
   if (!Number.isInteger(heapMb) || heapMb < 256) throw new Error('--heap takes a size in MiB, at least 256');
   console.log(`start: running the node under a ${heapMb} MiB heap limit (--heap <MiB> changes it), collections scheduled after commits`);
   // The limit goes after the arguments this process was started with: the last such flag wins, and one of 0 (no limit) among them must not undo it.

@@ -51,7 +51,7 @@ Writes never leave the cache before a root. An object created or modified since 
 
 The budget is unbounded by default, so a node with memory to spare decodes each object once, keeps it, and runs nearly as it did before the arena. The memory guard of [chapter 8](08-node.md) caps it as the heap fills: 100,000 objects at `warn`, 10,000 at `pressure`. Measured when the arena was introduced, at 191,896 accounts with two keys each under secp256k1 ([benchmarks.md](../benchmarks.md) section 4.10), against the same run before the arena, the resident mode cost about 6% more memory, the encoded copy beside the decoded one (607 MiB of heap after building against 597, and the array buffers, where the slabs live, at 79 MiB against 41), and 5 to 15% of speed (a block of 500 transfers among random accounts in 24.8 ms against 21.5; `get by id` on the small suite in 72 ns against 42, a map lookup instead of an array index). The capped mode saved 17% of the heap with an empty cache (489 MiB after a restart against 601) at the price of the same block taking twice as long, 41 ms; that is the degraded mode the guard turns on. The arena by itself did not move memory much, because decoded objects were never the bulk: they are about a sixth of the heap, 0.55 KB of the 3.2 KB an account costs, and the secondary indices, the name tree and the Merkle trees are the rest, which is what the later phases of STATE-PAGING.md put on disk.
 
-The arena itself can be a cache too. The application's store holds every committed object by id, written at every commit, so the copy in the arena is one the database could read back. Given a byte limit (`arenaBytes`, the CLI's `start --arena <MiB>`; unbounded by default) and a function that reads an object's bytes from the store, the database releases whole slabs beyond the limit once the application has written the last root, those nothing has read since the last pass first and never the one being filled. Each live object in a released slab has its reference set to -2, "stored": it is still committed, still in every index and every tree, and a read that misses the hot cache fetches its bytes from the store instead of from a slab, decodes them and caches the object. A read does not put the bytes back in the arena, so reading the whole state does not grow it; the object is in the arena again when it is next written, because a root writes every new encoding there. At a restart, objects are loaded into the arena until their bytes reach the limit and the rest are left in the store. This limit is in bytes and set by the operator, not turned by the memory guard: the slabs are `ArrayBuffer`s, outside the heap the guard watches (STATE-PAGING.md section 3.4, which also records that the specification first had the guard release "cold slabs" at `warn`, and why that was not built).
+The arena itself can be a cache too. The application's store holds every committed object by id, written at every commit, so the copy in the arena is one the database could read back. Given a byte limit (`arenaBytes`, the CLI's `start --arena <MiB>`; unbounded in a database by default, and in a node what the machine's memory leaves beside the heap limit, [chapter 8](08-node.md)) and a function that reads an object's bytes from the store, the database releases whole slabs beyond the limit once the application has written the last root, those nothing has read since the last pass first and never the one being filled. Each live object in a released slab has its reference set to -2, "stored": it is still committed, still in every index and every tree, and a read that misses the hot cache fetches its bytes from the store instead of from a slab, decodes them and caches the object. A read does not put the bytes back in the arena, so reading the whole state does not grow it; the object is in the arena again when it is next written, because a root writes every new encoding there. At a restart, objects are loaded into the arena until their bytes reach the limit and the rest are left in the store. This limit is in bytes and set by the operator, not turned by the memory guard: the slabs are `ArrayBuffer`s, outside the heap the guard watches (STATE-PAGING.md section 3.4, which also records that the specification first had the guard release "cold slabs" at `warn`, and why that was not built).
 
 ### The indices and the trees as caches over the store
 
@@ -1417,7 +1417,8 @@ The header comment is the design:
  * are now only in the store. Which slab goes is CLOCK again, a bit per slab
  * set by every read: a slab nothing has read since the last pass goes first.
  * The slabs are ArrayBuffers, outside V8's heap, so the limit is the owner's
- * to set in bytes; the memory guard, which watches the heap, does not see them.
+ * to set in bytes; the memory guard, which watches the heap, does not see them,
+ * and a node takes the limit from the machine's memory instead (memory.ts).
  */
 ```
 
@@ -1428,6 +1429,7 @@ A slab is `{ buf, used, dead, generation, touched }`, and `buf` becomes `null` w
     // The first slab is small so a tiny database costs little; each next doubles up to the maximum.
     const size = Math.max(need, Math.min(MAX_SLAB, FIRST_SLAB * 2 ** this.created));
     this.created++;
+    this.capacity += size;
     const slot = this.spare.pop();
     if (slot !== undefined) {
       const s = this.slabs[slot]!;
@@ -1455,6 +1457,7 @@ A slab is `{ buf, used, dead, generation, touched }`, and `buf` becomes `null` w
   private release(slot: number): number {
     const slab = this.slabs[slot]!;
     const size = slab.buf!.length;
+    this.capacity -= size;
     slab.buf = null;
     slab.used = 0;
     slab.dead = 0;
@@ -1547,8 +1550,8 @@ Two passes. The first releases every slab that holds nothing live (`dead >= used
    * enough. Returns the bytes released.
    */
   shrink(limit: number): number {
-    let capacity = 0;
-    for (const s of this.slabs) if (s.buf) capacity += s.buf.length;
+    if (this.capacity <= limit) return 0;
+    let capacity = this.capacity;
     let released = 0;
     for (let pass = 0; pass < 2 && capacity > limit; pass++) {
       for (let s = 0; s < this.slabs.length && capacity > limit; s++) {

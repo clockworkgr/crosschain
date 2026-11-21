@@ -17,7 +17,7 @@ import { DEFAULT_SCHEME, isPublicKey, keyPairFromSeed, Scheme, schemeName, signC
 import { InlineVerifier, type VerifyJob } from '../src/crypto/verifier.ts';
 import { Mempool } from '../src/mempool.ts';
 import { Node } from '../src/node/node.ts';
-import type { MemoryLevel, MemoryStats } from '../src/node/memory.ts';
+import { ARENA_FLOOR, OFF_HEAP_RESERVE, arenaRoom, memoryStats, physicalMemory, type MemoryLevel, type MemoryStats } from '../src/node/memory.ts';
 import { RpcServer } from '../src/rpc/server.ts';
 import { MemoryHub } from '../src/p2p/memory.ts';
 import { Network } from '../src/p2p/network.ts';
@@ -143,6 +143,48 @@ describe('the heap limit', () => {
       const r = spawnSync(process.execPath, [cli, 'start', '/nonexistent-node-directory'], { env: { ...process.env, NODE_OPTIONS: option, CROSSCHAIN_CHILD: '' }, encoding: 'utf8' });
       expect(r.stdout, option).not.toMatch(/running the node under/);
       expect(r.stderr, option).toMatch(/config\.json/); // it ran in place, and found no node there
+    }
+  });
+});
+
+describe('the arena of a node', () => {
+  it('is held to what the machine has beside a full heap, a slab at least, unless the operator says or the sample does not', async () => {
+    const MiB = 1048576;
+    const sample = (heapLimit: number, physical?: number): MemoryStats => ({ ...stats(0), heapLimit, physical });
+    expect(arenaRoom(sample(768 * MiB, 1024 * MiB))).toBe(ARENA_FLOOR); // nothing left beside the heap and the reserve
+    expect(arenaRoom(sample(1536 * MiB, 2048 * MiB))).toBe(512 * MiB - OFF_HEAP_RESERVE);
+    expect(arenaRoom(sample(4096 * MiB, 1024 * MiB))).toBe(ARENA_FLOOR); // a heap limit above the machine's memory
+    expect(arenaRoom(sample(768 * MiB))).toBe(Infinity);
+    // Under an old-generation limit the heap may take the young generation's reserve as well: that is what is left out.
+    expect(arenaRoom({ ...sample(1536 * MiB, 2048 * MiB), heapCeiling: 1728 * MiB })).toBe(64 * MiB);
+    // What the machine has is its memory, or a control group's limit where that is less; 0 and a figure above it are no limit.
+    expect([physicalMemory(8192, 2048), physicalMemory(8192, 0), physicalMemory(8192, 2 ** 60), physicalMemory(8192, 8192)]).toEqual([2048, 8192, 8192, 8192]);
+    expect(memoryStats().heapCeiling ?? memoryStats().heapLimit).toBeGreaterThanOrEqual(memoryStats().heapLimit);
+    // The process's own sample says what the machine has.
+    expect(memoryStats().physical).toBeGreaterThan(0);
+    expect(arenaRoom(memoryStats())).toBeGreaterThanOrEqual(ARENA_FLOOR);
+
+    const make = (name: string, physical: number | undefined, arenaBytes?: number) =>
+      Node.create({ name, genesis: twoAccountGenesis(name, keyPairFromSeed(seedFor(`r3/${name}/a`)), keyPairFromSeed(seedFor(`r3/${name}/c`))), dataDir: null, nodeKeySeed: seedFor(`r3/${name}/node`), validatorSeed: null, transport: new MemoryHub().transport(`${name}:1`), listenAddr: `${name}:1`, gc: { gc: null }, log: () => {}, arenaBytes, memory: { stats: () => sample(1536 * MiB, physical), intervalMs: 60_000 } });
+    const limitOf = (node: Node) => (node.app as CoreApp).db.memory().arenaLimit;
+    const sized = await make('arena-sized', 2048 * MiB);
+    const told = await make('arena-told', 2048 * MiB, 32 * MiB);
+    const unknown = await make('arena-unknown', undefined);
+    try {
+      expect([sized.arenaLimit, limitOf(sized)]).toEqual([256 * MiB, 256 * MiB]);
+      expect([told.arenaLimit, limitOf(told)]).toEqual([32 * MiB, 32 * MiB]);
+      expect([unknown.arenaLimit, limitOf(unknown)]).toEqual([Infinity, Infinity]);
+      // Taken once: a later sample that says something else does not move the figure away from the database's.
+      let physical = 2048 * MiB;
+      const moving = await Node.create({ name: 'arena-moving', genesis: twoAccountGenesis('arena-moving', keyPairFromSeed(seedFor('r3/arena-moving/a')), keyPairFromSeed(seedFor('r3/arena-moving/c'))), dataDir: null, nodeKeySeed: seedFor('r3/arena-moving/node'), validatorSeed: null, transport: new MemoryHub().transport('arena-moving:1'), listenAddr: 'arena-moving:1', gc: { gc: null }, log: () => {}, memory: { stats: () => sample(1536 * MiB, physical), intervalMs: 60_000 } });
+      try {
+        physical = 4096 * MiB;
+        expect([moving.arenaLimit, limitOf(moving)]).toEqual([256 * MiB, 256 * MiB]);
+      } finally {
+        await moving.stop();
+      }
+    } finally {
+      await Promise.all([sized, told, unknown].map((n) => n.stop()));
     }
   });
 });

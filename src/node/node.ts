@@ -39,7 +39,7 @@ import { BlockSync } from '../sync/blocksync.ts';
 import { checkMaxBlockBytes, type Genesis } from '../types/genesis.ts';
 import { makeLogger, type Logger, type LogLevel } from '../util/log.ts';
 import { BlockExecutor } from './executor.ts';
-import { GcScheduler, heapInUse, heapLimitFlag, MemoryGuard, memoryStats, type GcSchedulerOptions, type MemoryGuardOptions, type MemoryLevel, type MemoryStats } from './memory.ts';
+import { arenaRoom, GcScheduler, heapInUse, heapLimitFlag, MemoryGuard, memoryStats, type GcSchedulerOptions, type MemoryGuardOptions, type MemoryLevel, type MemoryStats } from './memory.ts';
 
 export interface NodeConfig {
   name: string;
@@ -66,7 +66,10 @@ export interface NodeConfig {
   retain?: { blocks?: number; versions?: number; snapshots?: number; memoryVersions?: number };
   /** Export a state snapshot every this many blocks; 0 disables. */
   snapshotInterval?: number;
-  /** The most bytes the application's arena of encoded objects may take, the rest read from the store; unbounded by default. */
+  /**
+   * The most bytes the application's arena of encoded objects may take, the rest read from the store. By default what
+   * the machine's memory leaves beside a full heap (`arenaLimit` below).
+   */
   arenaBytes?: number;
   /**
    * Where the application's secondary indices are read from. 'store' (the default) never builds their B+ trees and
@@ -411,7 +414,7 @@ export class Node {
         retainVersions: this.cfg.retain?.versions,
         snapshotInterval: this.cfg.snapshotInterval,
         snapshotsKept: this.cfg.retain?.snapshots,
-        arenaBytes: this.cfg.arenaBytes,
+        arenaBytes: this.arenaLimit,
         indexTrees: this.indexTrees === 'store' ? false : undefined,
         // Under a heap limit, a stored state whose trees would not fit in the room left below OPEN_FILL (half) of the limit is opened paged.
         heapRoom: heapLimitFlag() === null ? undefined : Math.max(0, Node.OPEN_FILL * memoryStats().heapLimit - heapInUse(memoryStats())),
@@ -871,6 +874,17 @@ export class Node {
   get memoryLevel(): MemoryLevel {
     return this.memoryGuard.level;
   }
+
+  /**
+   * The most the arena of encoded objects may take: what the operator set, or else what the machine's memory leaves
+   * beside a full heap (memory.ts, arenaRoom). The slabs are outside the heap, where the guard's levels do not reach,
+   * so the bound is taken once from the machine instead, when it is first asked for: where the arena stays within it
+   * nothing changes, and the objects beyond it are read from the store.
+   */
+  get arenaLimit(): number {
+    return (this.arenaLimit_ ??= this.cfg.arenaBytes ?? arenaRoom((this.cfg.memory?.stats ?? memoryStats)()));
+  }
+  private arenaLimit_: number | null = null;
 
   /** True while load is shed: the mempool's limit is lowered, costly RPC methods and new streams are refused. */
   get isShedding(): boolean {

@@ -71,7 +71,7 @@ What is shed and what is not follows from what the node is for. The mempool, the
 - `retain?`: `{ blocks?, versions?, snapshots?, memoryVersions? }`: blocks kept behind the latest (all when unset), the provable version window of the database, snapshots kept (2 by default in the default application, and never fewer than 1: a 0 is raised to 1), and how many of the provable past versions are kept in memory beside the current one (all of them when unset), the store answering for the rest ("Shedding load under memory pressure" below).
 - `snapshotInterval?`: export a snapshot every this many blocks (1,000 by default in the default application); 0 disables the export, and snapshots already in the store stay there and are still served.
 - `indexTrees?`: `'memory'` or `'store'`, where the application's secondary indices are read from. `'store'`, the default, never builds their B+ trees and reads LMDB: the node commits about a tenth more than it does while it has them and opens with a third less in its heap, a lookup by key costs the same and a page of a scan about twice as much, tens of microseconds. `'memory'` keeps the trees in the heap while they fit, dropped under memory pressure and rebuilt after it, for a node that mostly serves scans ("Shedding load under memory pressure" below).
-- `arenaBytes?`: the most bytes the application's arena of encoded objects may take, the rest being read from the store ([chapter 9](09-database.md)); unbounded by default.
+- `arenaBytes?`: the most bytes the application's arena of encoded objects may take, the rest being read from the store ([chapter 9](09-database.md)). By default it is what the machine's memory leaves beside a full heap (`arenaLimit`, section 5 of the start sequence below).
 - `verifier?`: a `Verifier`, what checks signatures. "Left out, the node makes a pool of worker threads of its own and closes it when it stops: signatures are most of what a block costs, and checked inline they hold the event loop, consensus timers and all. Several nodes in one process should share one pool and pass it here." Tests share one inline verifier; the localnet and benchmarks share one `WorkerVerifier` across all nodes in the process.
 - `timeouts?`, `limits?`: consensus timeouts and validation limits, partial overrides. `limits` is `Partial<Omit<ValidationLimits, 'maxBlockBytes'>>`: "The clock drift this node votes within, and for tests the evidence age. The block size is the chain's and comes from the genesis."
 - `network?`: the subset `desiredOutbound`, `maxInbound`, `connectIntervalMs`, `pingIntervalMs`, `idleTimeoutMs` of `NetworkConfig`.
@@ -367,7 +367,7 @@ The headers handler walks downward from the height asked, taking a stored block'
 
 The network is started early so peers can be found; `networkStarted` prevents `start()` from starting it twice. `evidenceAgeMs` tells state sync how far below the snapshot to fetch headers ([chapter 7](07-sync.md)): the operator's `limits.maxEvidenceAgeMs` if one was pinned, else the unbonding period held by the imported state, read through `getGlobal(db)` once the database exists, which is the figure the executor will prune by once the application is open (step 7). `scheme` is the node key's, which is genesis's: the validator sets state sync fetches must hold keys of it ([chapter 7](07-sync.md)), or the snapshot is not of the chain this genesis describes, and the chain state it writes records it. `transaction` is `env.transaction`, so the install's writes to the application store and the chain store land as one. A `null` result (no peers, no snapshots) falls through to a normal start from genesis. A thrown error propagates out of `Node.create`, here or at any later step of `init`, and `create` cleans up before it throws it on: the constructor has already claimed the directory, opened the environment and, given no verifier, made a worker pool, the network may be started, and since `create` returns no node the caller has nothing to stop. So `create` calls `stop()` on the node it could not set up, which stops the network if it was started, waits for the executor if there is one, closes the environment and the verifier pool the node owns and releases the claim on the directory; a failure of that `stop()` is swallowed, and the error of `init` is the one thrown. The same process can then call `Node.create` on that directory again.
 
-**5. The application.** `cfg.app` if given; otherwise a `CoreApp` on the env's `app` store. The genesis application state is parsed only if the store is empty (`CoreApp.hasState(kv)`), because a large genesis is streamed from its file once, at first start (DESIGN.md section 7). After state sync the store is not empty, so genesis is not parsed and the app opens at the snapshot height. Three options go to the application beside the retention and snapshot settings. `arenaBytes` is the config's, passed through. `indexTrees` is `false` when the setting is `'store'`, which it is unless the config says `'memory'` (the node reads it through its `indexTrees` getter, `this.cfg.indexTrees ?? 'store'`), and unset otherwise: `false` opens the database with its index trees left in the store, unset lets the application decide by the room. `heapRoom` is computed here, and only when the process runs under a heap limit (`heapLimitFlag()` of `src/node/memory.ts` finds a `--max-old-space-size`, which the CLI's `start` always sets): `Node.OPEN_FILL` (0.5, the share a rebuild is allowed) times the heap limit, less the heap in use now (`heapInUse(memoryStats())`, the old generation's use, as the guard measures it; `src/node/memory.ts` below), never below zero. It tells the application how much heap the trees of a stored state may take when it is opened; a tier estimated to need more is left in the store, and the node starts paged rather than running out of heap before the guard has taken its first sample ([chapter 11](11-application.md)). Without a heap limit the option is left unset and the store is opened whole. Two lines follow the application, whichever way it was made. With `'store'` the node calls `dropIndexTrees()` on the database, which does nothing to the `CoreApp` it has just opened without them and drops the trees of an application handed in through `cfg.app`. And if `retain.memoryVersions` is set and is less than the database's window in memory, the node calls `setHistoryWindow` with it, so the window in memory is shorter than the provable one from the start and never longer than what the store was opened with.
+**5. The application.** `cfg.app` if given; otherwise a `CoreApp` on the env's `app` store. The genesis application state is parsed only if the store is empty (`CoreApp.hasState(kv)`), because a large genesis is streamed from its file once, at first start (DESIGN.md section 7). After state sync the store is not empty, so genesis is not parsed and the app opens at the snapshot height. Three options go to the application beside the retention and snapshot settings. `arenaBytes` is the node's `arenaLimit`: the config's figure, or without one `arenaRoom` of a memory sample (`src/node/memory.ts`), which is the machine's memory (its control group's limit where that is less), less the most the heap may take (`heapCeiling`, V8's whole limit, where the sample has one: under `start` the old generation's limit and 192 MiB of young generation; else `heapLimit`) and `OFF_HEAP_RESERVE` (256 MiB, for the chunk cache, keys and the buffers of the store and the network), and `ARENA_FLOOR` (16 MiB, one full slab) at least. The slabs are outside the heap, where no level of the guard reaches, so the bound is taken once from the machine instead; it is counted against the heap's ceiling and not the heap in use, because the heap may fill to it and the slabs must still fit then, which makes it a reservation: a node whose heap stays far below its limit may read objects from the store with memory unused. The getter keeps the figure it first computes, so it and the database's never differ. A sample that does not say what the machine has (a test's own) gives no bound. `indexTrees` is `false` when the setting is `'store'`, which it is unless the config says `'memory'` (the node reads it through its `indexTrees` getter, `this.cfg.indexTrees ?? 'store'`), and unset otherwise: `false` opens the database with its index trees left in the store, unset lets the application decide by the room. `heapRoom` is computed here, and only when the process runs under a heap limit (`heapLimitFlag()` of `src/node/memory.ts` finds a `--max-old-space-size`, which the CLI's `start` always sets): `Node.OPEN_FILL` (0.5, the share a rebuild is allowed) times the heap limit, less the heap in use now (`heapInUse(memoryStats())`, the old generation's use, as the guard measures it; `src/node/memory.ts` below), never below zero. It tells the application how much heap the trees of a stored state may take when it is opened; a tier estimated to need more is left in the store, and the node starts paged rather than running out of heap before the guard has taken its first sample ([chapter 11](11-application.md)). Without a heap limit the option is left unset and the store is opened whole. Two lines follow the application, whichever way it was made. With `'store'` the node calls `dropIndexTrees()` on the database, which does nothing to the `CoreApp` it has just opened without them and drops the trees of an application handed in through `cfg.app`. And if `retain.memoryVersions` is set and is less than the database's window in memory, the node calls `setHistoryWindow` with it, so the window in memory is shorter than the provable one from the start and never longer than what the store was opened with.
 
 **6. The mempool.** Admission by `checkTx`, re-check after every commit. Just before it the evidence pool is given its record limit, `maxRecordBytes`: half the chain's block size less 1,024 and 8, which is what the block builder gives one piece of evidence ([chapter 4](04-consensus.md)).
 
@@ -787,6 +787,17 @@ The guard reports every level change to `onMemoryLevel`, and the node decides wh
     return this.memoryGuard.level;
   }
 
+  /**
+   * The most the arena of encoded objects may take: what the operator set, or else what the machine's memory leaves
+   * beside a full heap (memory.ts, arenaRoom). The slabs are outside the heap, where the guard's levels do not reach,
+   * so the bound is taken once from the machine instead, when it is first asked for: where the arena stays within it
+   * nothing changes, and the objects beyond it are read from the store.
+   */
+  get arenaLimit(): number {
+    return (this.arenaLimit_ ??= this.cfg.arenaBytes ?? arenaRoom((this.cfg.memory?.stats ?? memoryStats)()));
+  }
+  private arenaLimit_: number | null = null;
+
   /** True while load is shed: the mempool's limit is lowered, costly RPC methods and new streams are refused. */
   get isShedding(): boolean {
     return this.shedding;
@@ -1177,7 +1188,7 @@ The default height is `lastHeight - 1`, the latest height whose next header exis
 
 ### src/node/memory.ts
 
-Purpose: the two objects the node wires in step 8, with no dependency on the node. **`MemoryStats`** is one sample: `heapUsed`, `heapLimit` and `heapTotal`, the first and last from `v8.getHeapStatistics`, an optional `heapOld`, the old generation's use, present only when the limit is the old generation's, and `arrayBuffers`, `external` and `rss` from `process.memoryUsage`, the memory outside the heap, where ML-DSA keys, the database's arena and stored bytes live. **`memoryStats()`** takes one, and both the limit it reports and the use that is compared with it need a word:
+Purpose: the two objects the node wires in step 8, with no dependency on the node. **`MemoryStats`** is one sample: `heapUsed`, `heapLimit` and `heapTotal`, the first and last from `v8.getHeapStatistics`, an optional `heapOld`, the old generation's use, present only when the limit is the old generation's, and `arrayBuffers`, `external` and `rss` from `process.memoryUsage`, the memory outside the heap, where ML-DSA keys, the database's arena and stored bytes live, and an optional `physical`, the memory the process may use at all (`os.totalmem()`, or `process.constrainedMemory()` where a control group allows less), and an optional `heapCeiling`, V8's whole heap limit where it is above `heapLimit`. **`arenaRoom(sample)`** sizes the arena from the two: `physical` less `heapCeiling ?? heapLimit` and `OFF_HEAP_RESERVE`, `ARENA_FLOOR` at least, and `Infinity` for a sample without the figure (step 5 of the start sequence). **`memoryStats()`** takes one, and both the limit it reports and the use that is compared with it need a word:
 
 ```ts
 /**
@@ -1222,12 +1233,41 @@ function oldGenerationUsed(): number {
   return used;
 }
 
+/**
+ * The memory the process may use: the machine's, or what a control group allows of it where that is less (Node gives
+ * 0 where nothing constrains it, and some systems a figure above the machine's). Shared with the CLI's `start`, whose
+ * heap limit is a share of the same figure.
+ */
+export function physicalMemory(total: number = totalmem(), constrained: number = process.constrainedMemory?.() ?? 0): number {
+  return constrained > 0 && constrained < total ? constrained : total;
+}
+
+const PHYSICAL = physicalMemory();
+
+/** What the process holds outside the heap beside the arena, allowed for when the arena is sized: the dropped trees' chunk cache (128 MiB at most), keys, buffers of the store and the network. */
+export const OFF_HEAP_RESERVE = 256 * 1048576;
+/** The least an arena is held to: one full slab. */
+export const ARENA_FLOOR = 16 * 1048576;
+
+/**
+ * The most the arena of encoded objects may take on this machine: what its memory leaves beside a full heap and the
+ * reserve, a slab at least. Infinity when the sample does not say what the machine has. The heap's ceiling is the
+ * figure to plan with, not the heap in use: the heap may fill to it, and the slabs must still fit then. So the bound
+ * is a reservation against the heap the node was allowed, and a node whose heap stays well below its limit may read
+ * objects from the store with memory unused; a larger arenaBytes or a smaller heap limit is the answer to that.
+ */
+export function arenaRoom(s: MemoryStats): number {
+  if (s.physical === undefined) return Infinity;
+  return Math.max(ARENA_FLOOR, s.physical - (s.heapCeiling ?? s.heapLimit) - OFF_HEAP_RESERVE);
+}
+
 export function memoryStats(): MemoryStats {
   const h = getHeapStatistics();
   const m = process.memoryUsage();
   const heapLimit = OLD_LIMIT !== null ? Math.min(OLD_LIMIT, h.heap_size_limit) : h.heap_size_limit;
-  const stats: MemoryStats = { heapUsed: h.used_heap_size, heapLimit, heapTotal: h.total_heap_size, arrayBuffers: m.arrayBuffers, external: m.external, rss: m.rss };
+  const stats: MemoryStats = { heapUsed: h.used_heap_size, heapLimit, heapTotal: h.total_heap_size, arrayBuffers: m.arrayBuffers, external: m.external, rss: m.rss, physical: PHYSICAL };
   if (OLD_LIMIT !== null) stats.heapOld = oldGenerationUsed();
+  if (h.heap_size_limit > heapLimit) stats.heapCeiling = h.heap_size_limit;
   return stats;
 }
 
@@ -1481,7 +1521,7 @@ The cases that exercise the node's own wiring:
 - From `warn` until the history window has grown back, proofs and queries at heights more than two versions behind the current one (and at any time those older than `retain.memoryVersions`, when it is set) are read from the history records in the store, which is slower than from memory: every record after the height asked about is scanned and nothing is cached between reads. Only a restart reads the whole window back into memory at once. The recent transaction ids cost what their live window holds ([chapter 9](09-database.md)).
 - The room a stored state is opened into is an estimate made from object counts before anything is built (STATE-PAGING.md section 9.1); a heap too small even for a state opened with both tiers left in the store still aborts at startup. `start()` runs one major collection before the guard's first sample, because opening leaves garbage several times what it keeps and the sample would otherwise read a node that fits as `critical` (measured at a third of the resident heap, docs/benchmarks.md section 4.13).
 - Lowering the mempool's limits takes effect on what is pooled only at the next commit: on a chain that commits nothing, a pool above them stays as large as it is.
-- ArrayBuffers (ML-DSA keys, stored bytes, the database's arena) sit outside the V8 heap and outside the guard's fraction; a machine that runs out of physical memory for them meets the operating system's killer, not V8's limit. The guard reports `arrayBuffers` and `rss` beside the heap figures, but acts on the heap alone. The arena can be bounded by hand with `arenaBytes` (the CLI's `--arena`), which no level turns.
+- ArrayBuffers (ML-DSA keys, stored bytes, the database's arena) sit outside the V8 heap and outside the guard's fraction; a machine that runs out of physical memory for them meets the operating system's killer, not V8's limit. The guard reports `arrayBuffers` and `rss` beside the heap figures, but acts on the heap alone. The arena, the part that grows with the state, is bounded when the node opens its state: by `arenaBytes` (the CLI's `--arena`), or else by what the machine's memory leaves beside the heap at its largest and 256 MiB. No level turns it, nothing watches the array buffers afterwards, and the 256 MiB is an allowance, not a measurement.
 
 Exercises:
 

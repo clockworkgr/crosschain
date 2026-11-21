@@ -27,6 +27,7 @@
  * counted, so an operator can see the pauses.
  */
 import { PerformanceObserver, constants as perf } from 'node:perf_hooks';
+import { totalmem } from 'node:os';
 import { getHeapSpaceStatistics, getHeapStatistics } from 'node:v8';
 import type { Logger } from '../util/log.ts';
 
@@ -40,10 +41,20 @@ export interface MemoryStats {
    * heap without the young generation, whose garbage the limit does not bound. The levels are taken from it.
    */
   heapOld?: number;
+  /**
+   * The most the whole heap may take, when that is more than heapLimit: under an old-generation limit V8 adds the
+   * young generation's reserve to it. The levels do not count it; what is sized beside the heap does.
+   */
+  heapCeiling?: number;
   /** Bytes outside the heap: ArrayBuffers (keys, hashes, stored bytes) and other external memory. */
   arrayBuffers: number;
   external: number;
   rss: number;
+  /**
+   * Bytes of memory the process may use at all: the machine's, or its control group's limit where that is less.
+   * Absent when the sample does not say; nothing is sized by the machine then.
+   */
+  physical?: number;
 }
 
 /**
@@ -117,12 +128,41 @@ function oldGenerationUsed(): number {
   return used;
 }
 
+/**
+ * The memory the process may use: the machine's, or what a control group allows of it where that is less (Node gives
+ * 0 where nothing constrains it, and some systems a figure above the machine's). Shared with the CLI's `start`, whose
+ * heap limit is a share of the same figure.
+ */
+export function physicalMemory(total: number = totalmem(), constrained: number = process.constrainedMemory?.() ?? 0): number {
+  return constrained > 0 && constrained < total ? constrained : total;
+}
+
+const PHYSICAL = physicalMemory();
+
+/** What the process holds outside the heap beside the arena, allowed for when the arena is sized: the dropped trees' chunk cache (128 MiB at most), keys, buffers of the store and the network. */
+export const OFF_HEAP_RESERVE = 256 * 1048576;
+/** The least an arena is held to: one full slab. */
+export const ARENA_FLOOR = 16 * 1048576;
+
+/**
+ * The most the arena of encoded objects may take on this machine: what its memory leaves beside a full heap and the
+ * reserve, a slab at least. Infinity when the sample does not say what the machine has. The heap's ceiling is the
+ * figure to plan with, not the heap in use: the heap may fill to it, and the slabs must still fit then. So the bound
+ * is a reservation against the heap the node was allowed, and a node whose heap stays well below its limit may read
+ * objects from the store with memory unused; a larger arenaBytes or a smaller heap limit is the answer to that.
+ */
+export function arenaRoom(s: MemoryStats): number {
+  if (s.physical === undefined) return Infinity;
+  return Math.max(ARENA_FLOOR, s.physical - (s.heapCeiling ?? s.heapLimit) - OFF_HEAP_RESERVE);
+}
+
 export function memoryStats(): MemoryStats {
   const h = getHeapStatistics();
   const m = process.memoryUsage();
   const heapLimit = OLD_LIMIT !== null ? Math.min(OLD_LIMIT, h.heap_size_limit) : h.heap_size_limit;
-  const stats: MemoryStats = { heapUsed: h.used_heap_size, heapLimit, heapTotal: h.total_heap_size, arrayBuffers: m.arrayBuffers, external: m.external, rss: m.rss };
+  const stats: MemoryStats = { heapUsed: h.used_heap_size, heapLimit, heapTotal: h.total_heap_size, arrayBuffers: m.arrayBuffers, external: m.external, rss: m.rss, physical: PHYSICAL };
   if (OLD_LIMIT !== null) stats.heapOld = oldGenerationUsed();
+  if (h.heap_size_limit > heapLimit) stats.heapCeiling = h.heap_size_limit;
   return stats;
 }
 

@@ -7,13 +7,15 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { KvStoreApp } from '../src/app/kvstore.ts';
 import { Reader } from '../src/codec/reader.ts';
 import { encode } from '../src/codec/writer.ts';
-import { Consensus, MAX_DEFERRED_VOTES_PER_PEER, PAST_HEIGHTS_KEPT, VOTES_PER_PEER_SECOND, faultsShown } from '../src/consensus/consensus.ts';
+import { Consensus, MAX_DEFERRED_VOTES_PER_PEER, MAX_HEADS_VERIFYING, PAST_HEIGHTS_KEPT, VOTES_PER_PEER_SECOND, faultsShown } from '../src/consensus/consensus.ts';
 import { EvidencePool, evidenceBytes, verifyEvidence } from '../src/consensus/evidence.ts';
 import { MemorySignStateStore, PrivValidator } from '../src/consensus/privval.ts';
 import { HeightVoteSet } from '../src/consensus/votes.ts';
 import { toHex } from '../src/crypto/hash.ts';
 import { DEFAULT_SCHEME, keyPairFromSeed, schemeName, sign, signContext, zeroSignature, type KeyPair } from '../src/crypto/keys.ts';
 import type { Verifier } from '../src/crypto/verifier.ts';
+import { Network } from '../src/p2p/network.ts';
+import { PeerDb } from '../src/p2p/peerdb.ts';
 import { blockHash, commitHash, evidenceHash, type Block, type Commit } from '../src/types/block.ts';
 import { checkEvidenceShape, decodeEvidence, encodeEvidence, evidenceHeight, evidenceKey, evidenceValidator, makeDuplicateProposalEvidence, type DuplicateProposalEvidence, type Evidence, type FalseCitationEvidence, type ProposalHead } from '../src/types/evidence.ts';
 import { proposalHeadSignBytes, proposalSignBytes, type Proposal } from '../src/types/proposal.ts';
@@ -737,6 +739,61 @@ describe('a height that is over', () => {
     pool.pruneIf((e) => evidenceHeight(e) === 8n);
     expect([pool.size, pool.bytes]).toEqual([0, 0]);
     expect(EvidencePool.MAX_PENDING_BYTES).toBe(32 * 1024 * 1024);
+  });
+
+  it('hands a peer that connects what its proposers signed, the newest height first and no more than the peer verifies at a time', async () => {
+    // No more than the cap, of a height that went through more rounds than that.
+    const m = machine();
+    try {
+      m.consensus.start();
+      const rounds = MAX_HEADS_VERIFYING + 6;
+      const now = BigInt(Date.now());
+      const heads = Array.from({ length: rounds }, (_, r) => head(m.proposerOf(r), 1n, r, -1, blockHash(m.make(r, now + BigInt(r)))));
+      m.sync(rounds - 1, blockHash(m.make(rounds - 1, now)));
+      for (let r = 0; r < rounds; r++) await m.consensus.handleProposalHead(1n, r, heads[r]!, 'peer');
+      const past = m.consensus.messagesForPeer().pastHeads;
+      expect(past.length).toBe(MAX_HEADS_VERIFYING);
+      expect(past.map((h) => h.round)).toEqual(Array.from({ length: MAX_HEADS_VERIFYING }, (_, r) => r));
+    } finally {
+      m.consensus.stop();
+    }
+
+    // And a node sends them: a peer that connects after some heights is sent the head of each one kept, newest first.
+    net = await makeTestnet({ validators: 1, chainId: 'past-heads' });
+    const node = net.nodes[0]!;
+    await waitForHeight([node], 4n);
+    const got: { height: bigint; round: number; head: ProposalHead }[] = [];
+    const peer = new Network({
+      chainId: net.genesis.chainId,
+      nodeKey: keyPairFromSeed(seedFor('past-heads/peer')),
+      transport: net.hub.transport('peer:1'),
+      listenAddr: 'peer:1',
+      peerDb: new PeerDb(null, [net.addrOf(0)]),
+      verifier,
+      getHeight: () => 0n,
+      log: () => {},
+      connectIntervalMs: 50,
+    });
+    peer.on('proposalHead', (_from, msg) => void got.push({ height: msg.height, round: msg.round, head: msg.head }));
+    try {
+      peer.start();
+      await waitFor(() => got.some((h) => h.height === 1n), 5000, 'the heads of the heights that are over');
+      // Those of the heights that were over when it connected come together, before anything the node sends later.
+      const first = got.slice(0, got.findIndex((h) => h.height === 1n) + 1);
+      expect(first.length).toBeGreaterThanOrEqual(3);
+      expect(first.length).toBeLessThanOrEqual(PAST_HEIGHTS_KEPT + 1);
+      const heights = first.map((h) => h.height);
+      expect(heights).toEqual([...heights].sort((x, y) => (x < y ? 1 : -1)));
+      expect(new Set(heights).size).toBe(heights.length); // one round each, on a chain of one validator
+      // Each is what the proposer signed for the block the chain has at that height.
+      const key = keyPairFromSeed(net.validatorSeed(0));
+      for (const h of first) {
+        expect(toHex(h.head.blockHash)).toBe(toHex(blockHash(node.store.loadBlock(h.height)!.block)));
+        expect(await verifier.verifyOne({ publicKey: key.publicKey, msg: proposalHeadSignBytes(net.genesis.chainId, h.height, h.round, h.head.polRound, h.head.blockHash), sig: h.head.signature, context: signContext(net.genesis.chainId, 'proposal') })).toBe(true);
+      }
+    } finally {
+      await peer.stop();
+    }
   });
 
   it('is still held against a late vote, a late proposal and a prevote that named one of its rounds, and every application punishes what they show', async () => {
