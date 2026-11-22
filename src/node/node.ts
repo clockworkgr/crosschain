@@ -9,7 +9,8 @@ import { linkSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileS
 import type { Application } from '../app/types.ts';
 import { CoreApp } from '../app/core/app.ts';
 import { loadAppGenesis } from '../app/core/genesis.ts';
-import { Consensus, DEFAULT_LIMITS, DEFAULT_TIMEOUTS, type ConsensusTimeouts } from '../consensus/consensus.ts';
+import { KvKeptHeights } from '../consensus/kept.ts';
+import { Consensus, DEFAULT_LIMITS, DEFAULT_TIMEOUTS, PAST_HEIGHTS_KEPT, type ConsensusTimeouts } from '../consensus/consensus.ts';
 import { EvidencePool, evidenceId, verifyEvidence } from '../consensus/evidence.ts';
 import { decodeEvidence, encodeEvidence, evidenceHeight, evidenceValidator } from '../types/evidence.ts';
 import { decode } from '../codec/reader.ts';
@@ -482,6 +483,8 @@ export class Node {
       privValidator: this.privValidator,
       verifier: this.verifier,
       evidencePool: this.evidencePool,
+      // The heights consensus keeps to find evidence in, written beside the chain so that a restart does not lose them.
+      kept: new KvKeptHeights(this.env.store('kept')),
       broadcastProposal: (p, except) => this.network.broadcast({ type: 'proposal', proposal: p }, except),
       broadcastVote: (v, except) => this.network.broadcast({ type: 'vote', vote: v }, except),
       broadcastProposalHead: (height, round, head, except) => this.network.broadcast({ type: 'proposalHead', height, round, head }, except),
@@ -539,6 +542,7 @@ export class Node {
     });
 
     // Transactions and evidence use announce-and-fetch.
+    this.mempool.on('evicted', (evicted) => this.log('warn', 'mempool: transactions put out, its limits are lowered', { evicted, left: this.mempool.size }));
     this.mempool.on('tx', (hash, _tx, source) => this.network.broadcast({ type: 'inv', kind: InvKind.Tx, hashes: [hash] }, source));
     this.evidencePool.onAdded((ev) => this.network.broadcast({ type: 'inv', kind: InvKind.Evidence, hashes: [evidenceId(ev)] }));
     // What a peer announces and we lack is fetched at most once while a fetch is outstanding, in batches the serving
@@ -778,6 +782,7 @@ export class Node {
     if (this.stopping) return;
     this.blockSync.start();
     this.holdSigning();
+    this.knowCommittedEvidence();
     this.consensus.start();
     // Opening a store leaves garbage several times what it keeps (every stored entry read and checked), and the
     // guard's first sample would take it for a full heap and stop a node that fits: collect it first.
@@ -843,6 +848,8 @@ export class Node {
       });
       // A block being applied finishes its writes before the store goes away.
       await step(() => this.executor?.idle());
+      // And the height that block ended is kept for evidence, which consensus could not do when it was stopped above.
+      await step(async () => this.consensus?.writeEnded());
       await step(() => beforeClose?.());
       // The store the node opened, and also one it was handed for a directory it holds the claim on: the claim
       // says nobody else writes there, so it cannot be given up while that store is open.
@@ -885,6 +892,20 @@ export class Node {
     return (this.arenaLimit_ ??= this.cfg.arenaBytes ?? arenaRoom((this.cfg.memory?.stats ?? memoryStats)()));
   }
   private arenaLimit_: number | null = null;
+
+  /**
+   * Tell the evidence pool what the last blocks carried. The pool forgets what was committed when the node stops,
+   * and consensus reads back the heights it kept: a second half that comes again would make a proof the chain
+   * already has, and this node would propose it a second time. A proof about a kept height is in a block after
+   * that height, so the blocks since the oldest height kept are the ones to read.
+   */
+  private knowCommittedEvidence(): void {
+    const last = this.executor.state.lastHeight;
+    for (let h = last > BigInt(PAST_HEIGHTS_KEPT) ? last - BigInt(PAST_HEIGHTS_KEPT) : 1n; h <= last; h++) {
+      const evidence = this.store.loadBlock(h)?.block.evidence;
+      if (evidence && evidence.length > 0) this.evidencePool.markCommitted(evidence);
+    }
+  }
 
   /** True while load is shed: the mempool's limit is lowered, costly RPC methods and new streams are refused. */
   get isShedding(): boolean {

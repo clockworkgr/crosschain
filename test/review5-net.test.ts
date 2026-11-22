@@ -647,6 +647,85 @@ describe('the mempool', () => {
     expect((await pool.addTx(new Uint8Array([2]))).status).toBe('added');
   });
 
+  it('lets a check that holds a place finish before a pass begins the pending state again, and puts out one that lands above lowered limits', async () => {
+    // An application with a pending state: what was applied since it last began again. `after` runs when a check
+    // has applied its transaction and not returned yet, which is where a pass used to slip in.
+    const pendingApp = () => {
+      const state = { pending: [] as number[], after: null as (() => void) | null };
+      const app = {
+        checkTx: async (bytes: Uint8Array, opts: CheckTxOptions = {}) => {
+          await Promise.resolve();
+          const refused = opts.admit?.() ?? null;
+          if (refused !== null) return { ok: false, error: refused };
+          state.pending.push(bytes[0]!);
+          const after = state.after;
+          state.after = null;
+          after?.();
+          return { ok: true };
+        },
+        resetPending: () => void (state.pending = []),
+      } as unknown as Application;
+      return { app, state };
+    };
+    {
+      const { app, state } = pendingApp();
+      const pool = new Mempool(app, { maxTxs: 10 });
+      await pool.addTx(new Uint8Array([1]));
+      let pass: Promise<number> | null = null;
+      state.after = () => (pass = pool.update([]));
+      expect((await pool.addTx(new Uint8Array([2]))).status).toBe('added');
+      await pass;
+      // The pass waited for the second to be pooled: both were applied again, each once.
+      expect(pool.list().map((t) => t[0])).toEqual([1, 2]);
+      expect(state.pending).toEqual([1, 2]);
+    }
+    {
+      const { app, state } = pendingApp();
+      const pool = new Mempool(app, { maxTxs: 10 });
+      const evicted: number[] = [];
+      pool.on('evicted', (n) => evicted.push(n));
+      // The limit goes to nothing while the check holds its place: the pool is empty then, and no pass starts.
+      state.after = () => pool.setLimit(0);
+      expect((await pool.addTx(new Uint8Array([1]))).status).toBe('added');
+      await pool.update([]);
+      expect(pool.size).toBe(0);
+      expect(evicted).toEqual([1]);
+      expect(state.pending).toEqual([]);
+      expect(pool.seen(txHash(new Uint8Array([1])))).toBe(false);
+    }
+    {
+      // Many checks hold a place when the limits fall: pooled one after another above them, they start one pass
+      // between them and not one each.
+      const { app, state } = pendingApp();
+      const pool = new Mempool(app, { maxTxs: 40 });
+      let resets = 0;
+      const reset = app.resetPending!.bind(app);
+      app.resetPending = () => (resets++, reset());
+      let lowered = false;
+      const adding = Array.from({ length: 20 }, (_, i) => {
+        state.after = null;
+        return pool.addTx(new Uint8Array([i + 1]));
+      });
+      // Lowered once every check has applied and none has been pooled: after the first has run its check.
+      state.after = () => void (lowered || ((lowered = true), queueMicrotask(() => pool.setLimit(10))));
+      await Promise.all(adding);
+      await pool.update([]);
+      expect(pool.size).toBe(10);
+      expect(resets).toBeLessThanOrEqual(3);
+      expect(state.pending.length).toBe(10);
+    }
+    {
+      // Paused after a check applied its transaction: the transaction is pooled all the same, since its writes
+      // are in the pending state; one that has not got that far is turned away.
+      const { app, state } = pendingApp();
+      const pool = new Mempool(app, { maxTxs: 10 });
+      state.after = () => pool.pause('short of memory');
+      expect((await pool.addTx(new Uint8Array([1]))).status).toBe('added');
+      expect((await pool.addTx(new Uint8Array([2]))).status).toBe('paused');
+      expect([pool.size, state.pending]).toEqual([1, [1]]);
+    }
+  });
+
   it('counts the bytes of a transaction once: while it is checked, when it is pooled, and when the same one is checked twice at once', async () => {
     const big = (n: number) => new Uint8Array(20).fill(n);
     {
@@ -678,18 +757,20 @@ describe('the mempool', () => {
       expect([pool.size, pool.bytes]).toEqual([0, 0]);
     }
     {
-      // When a commit puts transactions out, the application begins its pending state again before any is checked.
+      // Every pass over the pool has the application begin its pending state again before anything is checked, and
+      // passes run one after another: the one a lowered limit starts, then the commit's.
       const calls: string[] = [];
       const app = { checkTx: async (bytes: Uint8Array) => (calls.push(`check ${bytes[0]}`), { ok: true }), resetPending: () => void calls.push('reset') } as unknown as Application;
       const pool = new Mempool(app, { maxTxs: 4, maxBytes: 1000 });
       for (const n of [1, 2, 3]) await pool.addTx(big(n));
       calls.length = 0;
       await pool.update([]);
-      expect(calls).toEqual(['check 1', 'check 2', 'check 3']);
-      pool.setLimit(2);
+      expect(calls).toEqual(['reset', 'check 1', 'check 2', 'check 3']);
       calls.length = 0;
-      expect(await pool.update([])).toBe(1);
-      expect(calls).toEqual(['reset', 'check 1', 'check 2']);
+      pool.setLimit(2);
+      expect(await pool.update([])).toBe(0);
+      expect(pool.size).toBe(2);
+      expect(calls).toEqual(['reset', 'check 1', 'check 2', 'reset', 'check 1', 'check 2']);
     }
   });
 

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { Mempool } from '../src/mempool.ts';
 import { CoreApp, migrateRecentTxIndex, openObjectDatabase } from '../src/app/core/app.ts';
 import { makeAuthority, type Authority } from '../src/app/core/authority.ts';
 import { signedTxBytes, signTransaction, withFees } from '../src/app/core/client.ts';
@@ -190,7 +191,28 @@ describe('core application', () => {
     expect((await app.checkTx(t2)).ok).toBe(true);
     const r = await block(app, [t1, t2]);
     expect(r.txResults.map((x) => x.ok)).toEqual([true, false]);
-    expect(app.balance(aliceId)).toBe(5000n - 3000n - FEES.transfer);
+    // The second fails in the block and pays its fee all the same.
+    expect(r.txResults[1]!.error).toMatch(/insufficient CORE; its fees were charged$/);
+    expect(app.balance(aliceId)).toBe(5000n - 3000n - 2n * FEES.transfer);
+  });
+
+  it('keeps in the mempool a transaction checked between a block and the pass over the pool that follows it', async () => {
+    const { app, aliceId } = await withAlice();
+    const send = (n: bigint) => tx([transferOp(aliceId, FAUCET_ID, 100n)], [alice], genesisTime + 60_000n + n);
+    const pool = new Mempool(app);
+    expect((await pool.addTx(send(1n))).status).toBe('added');
+    // The block is finalized and written; the pool has not been told yet when the next transaction comes.
+    await block(app, []);
+    expect((await pool.addTx(send(2n))).status).toBe('added');
+    // It is in the pending state already. The pass begins that state again, so checking it there is not a repeat.
+    await pool.update([]);
+    expect(pool.list()).toEqual([send(1n), send(2n)]);
+    // And the pending state holds each once: a third is checked after the two, not after three or four.
+    expect((await pool.addTx(tx([transferOp(aliceId, FAUCET_ID, 5000n - 200n - 3n * FEES.transfer)], [alice]))).status).toBe('added');
+    expect((await pool.addTx(tx([transferOp(aliceId, FAUCET_ID, 1n)], [alice], genesisTime + 60_000n + 9n))).error).toMatch(/insufficient CORE/);
+    const r = await block(app, pool.list());
+    expect(r.txResults.map((x) => x.ok)).toEqual([true, true, true]);
+    expect(app.balance(aliceId)).toBe(0n);
   });
 
   it('creates and issues user assets up to the max supply', async () => {

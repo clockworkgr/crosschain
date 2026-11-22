@@ -14,9 +14,9 @@ made, with [STAKING.md](../../STAKING.md), [FEES.md](../../FEES.md),
 [RPC-SYNC-PROOFS.md](../../RPC-SYNC-PROOFS.md) and [STATE-PAGING.md](../../STATE-PAGING.md) as
 the detailed specifications it points to.
 [REVIEW-2026-10-28.md](../../REVIEW-2026-10-28.md) records an external review and what each
-finding changed; the tutorial refers to findings by number. The test suite is 33 files and 337
+finding changed; the tutorial refers to findings by number. The test suite is 33 files and 342
 tests; `npm test` runs it under ML-DSA-44 and `CHAIN_SCHEME=secp256k1 npm test` runs it again
-under secp256k1, the other signature scheme a genesis may choose, where 336 run and one is
+under secp256k1, the other signature scheme a genesis may choose, where 341 run and one is
 skipped; `INDEX_TREES=0` and `TREES=0` run it with the object database's index trees or Merkle
 trees dropped from the start, the
 fallbacks STATE-PAGING.md describes.
@@ -97,7 +97,8 @@ it and chapter 11 the one real application behind it.
    expired transactions, runs begin-block staking steps, verifies in one batch the uncached
    signatures whose keys the state before the block already holds, evaluates each transaction in order
    inside its own session (checking there any signature whose key an earlier transaction of the
-   block introduced), runs end-block (proposals, the active set), writes the dynamic properties,
+   block introduced; one that fails there is undone and, if its signers agreed to its fees and
+   can pay them, charged them all the same), runs end-block (proposals, the active set), writes the dynamic properties,
    and computes the root; all of it inside one block session committed just before the root is
    taken, so a failure while that session is open is undone and leaves the database as the
    previous block left it. A failure while the root is taken can no longer be undone in memory:
@@ -129,7 +130,9 @@ it and chapter 11 the one real application behind it.
    anything else and remembers its last signature, and the block it is locked on, on disk across
    restarts. Signatures that prove a fault are evidence: two votes or two proposals for one
    place, a prevote that forgets a lock, or a prevote that names a majority that never was. Any
-   node that holds them gossips them, and the application slashes and tombstones the validator
+   node that holds them gossips them, and the application slashes and tombstones the validator.
+   A node keeps the votes and proposal heads of the last 16 heights for this, in memory and in
+   its store, so the second signature may come after the height is over and after a restart
    ([04](04-consensus.md), [11](11-application.md)).
 6. Validator set changes the application returns at height H take effect at H+2, so that every
    node agrees on who signs H+1 before anyone has executed H ([03](03-types.md), [05](05-mempool-executor.md)).
@@ -162,7 +165,7 @@ the concepts of the ones before it.
 3. [Types](03-types.md): validator sets and proposer selection, votes, blocks, evidence, chain
    state, genesis, transaction proofs.
 4. [Consensus](04-consensus.md): the Tendermint state machine, vote sets, the double-sign
-   guard, the evidence pool, block validation.
+   guard, the evidence pool, the heights kept for evidence, block validation.
 5. [Mempool and executor](05-mempool-executor.md): admission, reaping, recheck; applying
    decided blocks, crash recovery, the application interface.
 6. [Peer to peer](06-p2p.md): transports, framing, the handshake, messages, peer exchange,
@@ -179,7 +182,7 @@ the concepts of the ones before it.
 12. [RPC](12-rpc.md): JSON-RPC methods, event streams, limits, the client.
 13. [Light client](13-light-client.md): verifying headers and queries with proofs.
 14. [Wallet and CLI](14-wallet-cli.md): the keystore and the command line.
-15. [Tests](15-tests.md): the harness, every suite (33 files, 337 tests, run under either
+15. [Tests](15-tests.md): the harness, every suite (33 files, 342 tests, run under either
     signature scheme and with the database's trees resident or dropped), and how to write a new
     test.
 
@@ -200,7 +203,8 @@ Then [benchmarks.md](../benchmarks.md) for what it all costs.
   the RPC, configuration, the keystore, the peer database, the light client's saved anchor and
   the test application's snapshot.
 - **Errors.** `TxError` is a transaction's fault and becomes a failed result, and so does a
-  `DbError` thrown while applying one (an index refused the change); anything else is a bug,
+  `DbError` thrown while applying one (an index refused the change); in a block such a
+  transaction still pays its fees ([11](11-application.md)); anything else is a bug,
   propagates out of the application, and halts consensus on the node that hit it (`decide` logs
   `failed to apply decided block; halting` and stops the state machine; the process stays up).
 - **Logs.** A logger is a function `(level, message, fields)`; tests use a silent one.

@@ -10,6 +10,7 @@ import { toHex } from '../src/crypto/hash.ts';
 import { sign, signContext, keyPairFromSeed } from '../src/crypto/keys.ts';
 import { MemoryEnv, MemoryKv, type KvEnv } from '../src/store/kv.ts';
 import { blockHash } from '../src/types/block.ts';
+import { proposalSignBytes } from '../src/types/proposal.ts';
 import { VoteType, voteSignBytes, type Vote } from '../src/types/vote.ts';
 import { makeTestnet, seedFor, tx, verifier, waitFor, waitForHeight, type Testnet } from './helpers.ts';
 
@@ -55,6 +56,51 @@ describe('persistence and recovery', () => {
     await waitFor(() => signedAt() !== null, 15_000, () => `restarted validator to sign (restarted at ${h}, now ${net!.nodes[1]!.height})`);
     expect(signedAt()! - h).toBeLessThan(20n);
     expect(toHex(blockHash(restarted.store.loadBlock(h)!.block))).toBe(toHex(blockHash(net.nodes[1]!.store.loadBlock(h)!.block)));
+  });
+
+  it('a node restarted from disk still holds what the proposers of the last heights signed, and reports one that signed another', async () => {
+    tmp = mkdtempSync(join(tmpdir(), 'crosschain-'));
+    const dir = tmp;
+    // Four validators and a node without a key, which is the one stopped: nothing of this is about its own signing.
+    net = await makeTestnet({ validators: 4, fullNodes: 1, dataDirFor: (i) => (i === 4 ? join(dir, 'n4') : null) });
+    await waitForHeight(net.nodes, 4n);
+    await net.nodes[4]!.stop();
+
+    const restarted = await net.makeNode(4, { dataDir: join(dir, 'n4') });
+    net.nodes[4] = restarted;
+    // The last height it committed before it stopped.
+    const late = restarted.height;
+    const stored = restarted.store.loadBlock(late)!.block;
+    await restarted.start();
+    // The heights it kept are held again, the last one it committed among them.
+    expect(restarted.consensus.messagesForPeer().pastHeads.some((h) => h.height === late && toHex(h.head.blockHash) === toHex(blockHash(stored)))).toBe(true);
+
+    // The proposer of that height signed another proposal for its round and shows it to this node alone, now.
+    // Whose round that was is the node's to say: the same proposal is signed with each validator's key, and only
+    // the one by the proposer of the round verifies. (The block may be one an earlier round's proposer made.)
+    const round = restarted.consensus.messagesForPeer().pastHeads.find((h) => h.height === late)!.round;
+    const unsigned = { height: late, round, polRound: -1, block: { ...stored, header: { ...stored.header, time: stored.header.time + 1n } } };
+    const chainId = net.genesis.chainId;
+    for (const k of [0, 1, 2, 3].map((i) => keyPairFromSeed(net!.validatorSeed(i)))) {
+      await restarted.consensus.handleProposal({ ...unsigned, signature: sign(proposalSignBytes(chainId, unsigned), k.secretKey, signContext(chainId, 'proposal')) }, null);
+    }
+    const apps = net.nodes.slice(0, 4).map((n) => n.app as KvStoreApp);
+    await waitFor(() => apps.every((a) => a.slashed.some((x) => x.kind === 'duplicateProposal' && x.height === late)), 30_000, 'the two proposals to reach every application');
+    expect(apps.every((a) => a.slashed.length === 1)).toBe(true);
+
+    // Restarted once more and shown the same again, it makes no second proof of it: it holds the heights it kept,
+    // and it knows what the blocks since then carried.
+    await restarted.stop();
+    const again = await net.makeNode(4, { dataDir: join(dir, 'n4') });
+    net.nodes[4] = again;
+    await again.start();
+    expect(again.consensus.messagesForPeer().pastHeads.some((h) => h.height === late)).toBe(true);
+    for (const k of [0, 1, 2, 3].map((i) => keyPairFromSeed(net!.validatorSeed(i)))) {
+      await again.consensus.handleProposal({ ...unsigned, signature: sign(proposalSignBytes(chainId, unsigned), k.secretKey, signContext(chainId, 'proposal')) }, null);
+    }
+    expect(again.evidencePool.held.pending).toBe(0);
+    await waitForHeight(net.nodes.slice(0, 4), net.nodes[0]!.height + 3n);
+    expect(apps.every((a) => a.slashed.length === 1)).toBe(true);
   });
 
   it("saves a block and the application's state in one store transaction when the node holds the application, and in two otherwise", async () => {
@@ -107,8 +153,12 @@ describe('persistence and recovery', () => {
     const other = noting();
     await run(other.env, new CoreApp({ genesis: net.genesis, verifier, kv: new MemoryKv() }));
     expect(other.transactions()).toBe(0);
-    expect(other.writes.every((w) => w === 'chain alone')).toBe(true);
-    expect(other.writes.length).toBeGreaterThanOrEqual(3);
+    // The heights consensus keeps for evidence are written between blocks, in neither case as part of one.
+    const blocks = other.writes.filter((w) => !w.startsWith('kept '));
+    expect(blocks.every((w) => w === 'chain alone')).toBe(true);
+    expect(blocks.length).toBeGreaterThanOrEqual(3);
+    for (const w of [...own.writes, ...other.writes]) if (w.startsWith('kept ')) expect(w).toBe('kept alone');
+    expect(own.writes.some((w) => w === 'kept alone')).toBe(true);
   });
 
   it('double-sign evidence is built, included in a block, and handed to the app', async () => {

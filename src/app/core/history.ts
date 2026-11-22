@@ -30,6 +30,7 @@ export const HistoryKind = {
   unbondingMatured: 6,
   redelegationMatured: 7,
   forcedUnbond: 8,
+  failedFee: 9,
 } as const;
 export type HistoryKindValue = (typeof HistoryKind)[keyof typeof HistoryKind];
 
@@ -64,6 +65,7 @@ export const virtualData = {
   slash: (validator: ObjectId, amount: bigint, doubleSign: boolean) => encode((w) => w.u64(validator).u64(amount).bool(doubleSign)),
   validator: (validator: ObjectId) => encode((w) => w.u64(validator)),
   matured: (validator: ObjectId, tokens: bigint) => encode((w) => w.u64(validator).u64(tokens)),
+  failedFee: (amount: bigint) => encode((w) => w.u64(amount)),
   redelegationMatured: (source: ObjectId, destination: ObjectId, tokens: bigint) => encode((w) => w.u64(source).u64(destination).u64(tokens)),
 };
 
@@ -82,6 +84,8 @@ export function decodeVirtualData(kind: HistoryKindValue, data: Uint8Array): Rec
       case HistoryKind.unbondingMatured:
       case HistoryKind.forcedUnbond:
         return { validator: r.u64(), tokens: r.u64() };
+      case HistoryKind.failedFee:
+        return { amount: r.u64() };
       case HistoryKind.redelegationMatured:
         return { source: r.u64(), destination: r.u64(), tokens: r.u64() };
       default:
@@ -121,7 +125,12 @@ export class HistoryRecorder {
     this.opIndex = index;
   }
 
-  /** Keep the transaction's entries if it succeeded. */
+  /** The transaction failed: what its operations recorded goes, and what is recorded from here on is of the failure. */
+  failTx(): void {
+    this.pending = [];
+  }
+
+  /** Keep the transaction's entries if it succeeded, or failed and was charged for it. */
   endTx(ok: boolean): void {
     if (ok) this.entries.push(...this.pending);
     this.pending = [];

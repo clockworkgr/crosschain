@@ -108,7 +108,7 @@ As with the duplicate vote, the usual cause is not malice but a restart: a valid
 
 Evidence is a self-contained proof of misbehaviour. Any node that holds the signatures can build it (consensus does, when a vote set reports a conflict, when a precommit and a later prevote of one validator show a lock forgotten, when the prevotes of a round rule out the polka a later prevote names, and when a second proposal arrives for a round), nodes gossip it by inventory like transactions (`RPC-SYNC-PROOFS.md` section 4.4), proposers include it in blocks, every validator verifies it against the validator set of the height it refers to, and the executor hands it to the application as `misbehavior` (next chapter). Evidence older than the unbonding period is rejected, by block time, so that stake cannot escape a slash by leaving before the proof lands (`STAKING.md` section 2.2).
 
-The two halves of a proof need not arrive in the same height. A validator that signs twice can show one node the second signature when the height is already decided, and a node that dropped everything of a height on leaving it would never hold both. So consensus keeps the votes and the proposals' signatures of the last `PAST_HEIGHTS_KEPT` heights, 16, takes late votes and proposals for them, and passes a late vote on if it is new, so that two votes shown to two nodes still meet at one of them. Nothing kept there can change a decision. The price is paid by a validator that is restarted without the record of what it last signed: it signs again in heights it already signed in, and its peers now hold the first signatures. That was always a double sign; it is now also found. `privval.ts`, below, is what prevents it, and for a validator that lost the record the node adds one thing: it signs nothing from its start until it is level with the peers it has heard ([chapter 8](08-node.md)), which keeps it out of the heights those peers have decided, and not out of the one they are in.
+The two halves of a proof need not arrive in the same height. A validator that signs twice can show one node the second signature when the height is already decided, and a node that dropped everything of a height on leaving it would never hold both. So consensus keeps the votes and the proposals' signatures of the last `PAST_HEIGHTS_KEPT` heights, 16, takes late votes and proposals for them, and passes a late vote on if it is new, so that two votes shown to two nodes still meet at one of them. Nothing kept there can change a decision. A node that is stopped and started again would lose them all the same if they were only in memory, and a restart is exactly when a validator may sign a second time; so each kept height is also written to the node's store when it ends, and read back at the start (`kept.ts`, below). The price is paid by a validator that is restarted without the record of what it last signed: it signs again in heights it already signed in, and its peers now hold the first signatures. That was always a double sign; it is now also found. `privval.ts`, below, is what prevents it, and for a validator that lost the record the node adds one thing: it signs nothing from its start until it is level with the peers it has heard ([chapter 8](08-node.md)), which keeps it out of the heights those peers have decided, and not out of the one they are in.
 
 ### Message flow
 
@@ -132,7 +132,7 @@ If `P` is offline, the propose timeout fires at 3000 ms: `onTimeoutPropose` move
 
 ## The code, file by file
 
-The modules in dependency order: `votes.ts` depends only on types and crypto, `privval.ts` on those, the codec and `writeAtomic` from `src/store/files.ts`; `evidence.ts` on types and the verifier; `validate.ts` on `evidence.ts`; `consensus.ts` on all four.
+The modules in dependency order: `votes.ts` depends only on types and crypto, `privval.ts` on those, the codec and `writeAtomic` from `src/store/files.ts`; `evidence.ts` on types and the verifier; `validate.ts` on `evidence.ts`; `kept.ts` on types, the codec, the index keys of `src/db/keys.ts` and the key-value store; `consensus.ts` on the first four and on the interface `kept.ts` declares.
 
 ### src/consensus/privval.ts
 
@@ -281,7 +281,7 @@ The rest of the class:
   }
 ```
 
-The literals `1` and `2` are `VoteType.Prevote` and `VoteType.Precommit`; the file imports only the type, not the constant. Methods: `prevotes(r)`, `precommits(r)`, `set(vote)` (picks the set by type), `has(vote)` (true only if the same validator already cast the same vote, hash and `polRound`, in that set; used by `handleVote` to drop duplicates before paying for verification), `allVotes()` (every vote of every round and type, for `messagesForPeer`), `roundNumbers()` (sorted ascending; rule 49 and rule 55 iterate it), `dropRoundsAbove(r)` (forgets the rounds after `r`, when a height that is over is kept; `keepHeight`, below), and:
+The literals `1` and `2` are `VoteType.Prevote` and `VoteType.Precommit`; the file imports only the type, not the constant. Methods: `prevotes(r)`, `precommits(r)`, `set(vote)` (picks the set by type), `has(vote)` (true only if the same validator already cast the same vote, hash and `polRound`, in that set; used by `handleVote` to drop duplicates before paying for verification), `allVotes()` (every vote of every round and type, for `messagesForPeer` and for the store of kept heights), `allAlternates()` (the second votes of validators that signed two for one place, all rounds and both types: what `allVotes` leaves out, for that store), `place(vote)` (what is held in the place a vote belongs to, `{ held, other }`: the vote that counts there and the one put aside, either of them null; `VoteSet.other(index)` gives the second), `restore(held, others)` (takes back what a set held, as read from the store: `restoreKept`, below), `roundNumbers()` (sorted ascending; rule 49 and rule 55 iterate it), `dropRoundsAbove(r)` (forgets the rounds after `r`, when a height that is over is kept; `keepHeight`, below), and:
 
 ```ts
   /** Power of validators that have cast any vote in round r. Used to detect that the network has moved on. */
@@ -445,6 +445,33 @@ Two points deserve attention. First, `appHash` and `lastResultsHash` are compare
 
 **`verifyBlockSignatures(chainId, state, block, verifier, validatorSetAtHeight)`** verifies `block.lastCommit` with `verifyCommit` against `state.lastValidators` and `state.lastBlockHash`, then every evidence item with `verifyEvidence` against the set of its own height, obtained from the executor.
 
+### src/consensus/kept.ts
+
+The heights that are over, as `consensus.ts` keeps them to find evidence in (`PastHeight`, below), written to a key-value store. The file header gives the reason: "Without it a node that was restarted holds nothing of the heights before, and the second half of a proof that reaches it then is dropped for want of the first."
+
+There is one entry for each thing kept, under the height first, "so that a vote that comes late is one small write and a height that falls out of the window is one range to delete". The keys are built with `key` of `src/db/keys.ts` ([chapter 9](09-database.md)): the height as a big-endian u64, one byte for the kind (the private `KIND`), then what the kind needs, a u32 round and for a vote its type (u8) and the validator's index (u32):
+
+```
+height | 0                          the round the height ended in
+height | 1 | round                  what the round's proposer signed
+height | 2 | round | type | index   the vote held in that place
+height | 3 | round | type | index   the other vote of a validator that signed two for it
+```
+
+The values are the round as a u32, a `ProposalHead` (`encodeHead`) and a `Vote` (`encodeVote`).
+
+One thing consensus holds of a kept height is left out on purpose: the rounds whose proposer it has already reported for two proposals (`proposedTwice`). The header says why: "The proof may have been waiting in the evidence pool when the node stopped, and the pool is not kept: a node that remembered the report and not the proof would turn the second proposal away when it came again, and the proof would be lost." So after a restart nobody counts as reported, a second proposal is verified again, and the proof is made again; if the chain already has it, the pool refuses it as committed, which the node tells the pool at its start from the evidence of the last blocks (`knowCommittedEvidence`, [chapter 8](08-node.md)).
+
+- **`KeptRecord`** is what was kept of one height: `height`, `maxRound`, `heads` (a `ProposalHead` by round), `votes` (the votes held in their places) and `others` (the second votes of validators that signed two).
+- **`KeptHeights`** is the interface consensus writes through, so that a test can hand it something else: `save(record)` writes the whole of a height "in place of anything held for it"; `putPlace(held, other)` writes one place of a height already written "as it stands after a vote came for it late: the vote held there and the one put aside, if any", and `putHead(height, round, head)` adds a head to one; `prune(below)` lets go of every height below one; `load()` returns the heights held, lowest first.
+- **`KvKeptHeights`** implements it on a `KvStore` ([chapter 10](10-store.md)). `save` is one write transaction: it deletes every key under the height's prefix (`clear`, up to `prefixEnd` of the prefix) and puts the round, the heads, the votes and the others. `putPlace` is one write that puts the held vote under kind 2 and either puts the other under kind 3 or, given null, deletes whatever kind 3 held for that place, so that a place read back has exactly what the vote set had. `putHead` is one `put` in a write of its own. `prune` deletes the range from height 0 up to `below`, and does nothing for `below` of zero or less. `load` walks the whole store in key order, reads the height and the kind out of each key and gathers the entries by height; a height with no kind-0 entry "was not written whole and is left out", which is what happens to a late vote written for a height that was never saved.
+
+The header's last paragraph is a decision worth noticing: "Nothing here is verified again when it is read back: it was verified before it was kept, and the store is the node's own." A vote is some 2.4 KiB under ML-DSA-44 and verifying one costs far more than reading it, so re-verifying sixteen heights at every start would be paid for nothing: whoever can write the node's store can do worse than plant a vote. What is found in the kept votes still becomes evidence that every other node verifies before it counts (`verifyEvidence`).
+
+The cost is the writes. `save` writes all the votes of the height once, when the height ends: with N validators about 2N votes for each round the height went through, so about 0.5 MiB a height for 100 ML-DSA-44 validators and one round, and sixteen such heights held. Under secp256k1 a vote is little more than a hundred bytes, and the same height some 25 KiB.
+
+`test/faults.test.ts`, "is written to the store as it is kept, and a node that starts again holds it against what comes then", begins with the store by itself: two heights saved, a place and a head put for one of them and a place for a height never saved, and a second `KvKeptHeights` on the same store loads the two heights with the late entries in their places and nothing of the third; a place written again holds what it is given, with nothing left aside where null was given; a height saved again holds only what it was given, and `prune` leaves the heights from its bound up. The rest of the case is a vote set read back as it was held, and a machine that keeps a height, stops, and is followed by others on the same store ([chapter 15](15-tests.md)).
+
 ### src/consensus/consensus.ts
 
 The state machine. Its file header is a good summary and should be read first; the key sentence is that the machine "is purely event driven: a proposal arrives, a vote arrives, or a timer fires; after each event every rule is re-evaluated until none fires", and that each numbered rule in `evaluateRules` cites a line of the Tendermint paper's pseudocode (Algorithm 1 in Buchman, Kwon and Milosevic 2018).
@@ -457,9 +484,9 @@ The state machine. Its file header is a good summary and should be read first; t
 - **`MAX_ROUND_AHEAD`** is 1000. The comment: "Rounds beyond this many ahead of ours are ignored; a round number is otherwise a free CPU budget for a peer." Review finding 6 found that a proposal for round 4294967295 made the node run billions of proposer-priority iterations before even checking the signature, because `proposerAt(r)` costs O(r).
 - `MAX_NEXT_HEIGHT_PROPOSALS` (8) and `MAX_NEXT_HEIGHT_PROPOSALS_PER_VALIDATOR` (2), the proposals for the next height held until it starts, "in all and signed by any one validator", are private. `MAX_EVIDENCE_PER_BLOCK` is imported from `validate.ts`.
 - **`VOTES_PER_PEER_SECOND`** is 200: the votes of one peer whose signatures a node verifies in a second, "or eight for each validator if that is more"; `MAX_DEFERRED_VOTES_PER_PEER`, 1,024, is the least number of votes over it that may wait for one peer (64 for each validator if that is more, up to `DEFERRED_VOTES_CAP`, 32,768), and `DEFERRED_VOTES_MS`, 250, how long before they are tried again; `VOTE_FLOOD_POINTS`, 10, is what a peer is charged for a second in which a vote of its found no room, and `MAX_REFUSED`, 64, the most evidence that waits for room in the pool.
-- **`PAST_HEIGHTS_KEPT`** is 16: the heights that are over whose votes and proposals are kept, "to hold a late vote or proposal against". The private **`PastHeight`** is what is kept of one: `validators`, `votes` (the height's `HeightVoteSet`), `maxRound` (the round it ended in), `proposals` (what each round's proposer signed, a `ProposalHead` by round; the height's `heads`) and `proposedTwice` (the rounds already reported).
+- **`PAST_HEIGHTS_KEPT`** is 16: the heights that are over whose votes and proposals are kept, "to hold a late vote or proposal against". The private **`PastHeight`** is what is kept of one: `validators`, `votes` (the height's `HeightVoteSet`), `maxRound` (the round it ended in), `proposals` (what each round's proposer signed, a `ProposalHead` by round; the height's `heads`) and `proposedTwice` (the rounds already reported). A `KeptRecord` of `kept.ts` is the same thing without the validator set, which the node has by height, and without the reported rounds, which are not written.
 - **`StaleHeightError`** is thrown by the executor when a block arrives for a height that has already passed; `decide` treats it as "block sync got there first".
-- **`ConsensusDeps`** is everything consensus needs from the node. Reading the fields is reading the node wiring in `src/node/node.ts`: `chainId`; `getState()` is the executor's chain state; `applyBlock` and `updateCommit` go to the executor; `blockTimeAt` reads stored headers for evidence age; `requestBlock` broadcasts a `blockRequest` (the hash argument is accepted but the node sends only the height); `scorePeer` feeds the p2p scoring; `getLastCommit` loads the previous block's commit, needed to build a block; `validatorSetAtHeight` for evidence verification and for votes of the next height; `reapTxs(maxBytes)` is `mempool.reap`; `privValidator` is null on a full node; `verifier`; `evidencePool`; `broadcastProposal` and `broadcastVote` with an `exceptPeer` so a message is not echoed to its sender; the optional `broadcastProposalHead`, which sends what a round's proposer signed without the block (below); the optional `signingHeld()`, which answers why this validator is not to sign for now, or null (the node holds a validator back from its start until it is level with a peer, [chapter 8](08-node.md)); optional `timeouts`, `limits` and `now` (injectable clock); `log`.
+- **`ConsensusDeps`** is everything consensus needs from the node. Reading the fields is reading the node wiring in `src/node/node.ts`: `chainId`; `getState()` is the executor's chain state; `applyBlock` and `updateCommit` go to the executor; `blockTimeAt` reads stored headers for evidence age; `requestBlock` broadcasts a `blockRequest` (the hash argument is accepted but the node sends only the height); `scorePeer` feeds the p2p scoring; `getLastCommit` loads the previous block's commit, needed to build a block; `validatorSetAtHeight` for evidence verification and for votes of the next height; `reapTxs(maxBytes)` is `mempool.reap`; `privValidator` is null on a full node; `verifier`; `evidencePool`; the optional `kept`, a `KeptHeights` "where the heights that are over are written, to be held again after a restart (kept.ts); without it they are in memory only", which is how most tests run; `broadcastProposal` and `broadcastVote` with an `exceptPeer` so a message is not echoed to its sender; the optional `broadcastProposalHead`, which sends what a round's proposer signed without the block (below); the optional `signingHeld()`, which answers why this validator is not to sign for now, or null (the node holds a validator back from its start until it is level with a peer, [chapter 8](08-node.md)); optional `timeouts`, `limits` and `now` (injectable clock); `log`.
 - `RoundProposal` (private) is what the machine stores per round: the `proposal`, whether the block was `valid`, its `hash`, and `fetched` for a block obtained through `handleFetchedBlock` rather than from the proposer.
 
 #### State
@@ -472,7 +499,99 @@ Two getters: `isValidator` (a key is present and its address is in the current s
 
 #### Lifecycle: `start`, `stop`, `restart`
 
-`start()` sets `running` and calls `startHeight()`. `stop()` clears `running` and every timer; every handler and timer callback checks `running` first, so a stopped machine ignores late events. `restart()` is called by block sync after it applied blocks behind consensus's back: if consensus is already on the height after the last committed block (`state.lastHeight + 1n === this.height`), nothing happens; otherwise `startHeight()` moves to that height.
+`start()` sets `running`, reads back the kept heights if it holds none (`restoreKept`), and calls `startHeight()`. `stop()` writes the height that has just ended, if one has (`writeEnded`), and clears `running` and every timer; every handler and timer callback checks `running` first, so a stopped machine ignores late events. `restart()` is called by block sync after it applied blocks behind consensus's back: if consensus is already on the height after the last committed block (`state.lastHeight + 1n === this.height`), nothing happens; otherwise `startHeight()` moves to that height.
+
+```ts
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    if (this.past.size === 0) this.restoreKept();
+    this.startHeight();
+  }
+
+  /**
+   * What the store holds of the heights before the one about to start, back in memory as it was kept: a node that
+   * was restarted holds the first half of a proof whose second half comes now. A height whose validator set is not
+   * at hand any more is left out, and so is anything that does not read back: the heights are for finding evidence
+   * in, and a node without them runs as one that has just started.
+   */
+  private restoreKept(): void {
+    const kept = this.d.kept;
+    if (!kept) return;
+    try {
+      const next = this.d.getState().lastHeight + 1n;
+      kept.prune(next - BigInt(PAST_HEIGHTS_KEPT));
+      for (const r of kept.load()) {
+        if (r.height >= next) continue; // written by a node that was further on than this state: not this chain's past
+        const validators = this.d.validatorSetAtHeight(r.height);
+        if (!validators) continue;
+        const votes = new HeightVoteSet(r.height, validators);
+        const ofIt = (v: Vote) => v.height === r.height && v.round <= r.maxRound && validators.byIndex(v.validatorIndex) !== undefined;
+        votes.restore(r.votes.filter(ofIt), r.others.filter(ofIt));
+        for (const round of r.heads.keys()) if (round > r.maxRound) r.heads.delete(round);
+        // Nobody is taken as reported already: the proof may not have outlived the node that made it. One the chain
+        // has is refused by the pool when it is made again, which the node tells of the last blocks' evidence at start.
+        this.past.set(r.height, { validators, votes, maxRound: r.maxRound, proposals: r.heads, proposedTwice: new Set() });
+      }
+      if (this.past.size > 0) this.log('info', 'heights kept for evidence read back', { heights: this.past.size });
+    } catch (e) {
+      this.past.clear();
+      this.log('warn', 'the heights kept for evidence could not be read back; starting without them', { err: (e as Error).message });
+    }
+  }
+
+  /** Write to the store, if there is one; what is kept there is a help, and a write that fails must not stop a round. */
+  private toKept(what: (kept: KeptHeights) => void): void {
+    if (!this.d.kept) return;
+    try {
+      what(this.d.kept);
+    } catch (e) {
+      this.log('warn', 'a height kept for evidence could not be written', { err: (e as Error).message });
+    }
+  }
+
+  /** The round a height that is over ended in: this node's, or the one it was committed in if block sync applied a block decided later. */
+  private endRound(): number {
+    const commit = this.d.getLastCommit();
+    return Math.max(this.round, this.decided ? this.decidedRound : 0, commit && commit.height === this.height ? commit.round : 0);
+  }
+```
+
+`restoreKept` runs only while `past` is empty, which is the first `start()` of a `Consensus`: a machine stopped and started again in one process still has what it kept and reads nothing. The next height is the one after the last block the chain state holds. The store is pruned to the window first, so heights that fell out of it while the node was down are not read at all. Of what `load` returns, a height at or above the next one is passed over ("written by a node that was further on than this state: not this chain's past"), and so is a height whose validator set `validatorSetAtHeight` no longer has. For the others a `HeightVoteSet` is built and given what was stored with `restore(held, others)`, after a vote of another height, of a round after the one the height ended in, or with an index the set has no validator for was left out. `restore` adds the votes held in their places "as votes are", through `add`, so which of them count for their block follows from the majorities among them as it did; the votes put aside are then put back beside them with `VoteSet.putAside`, which sets the second vote of a place that holds a first and does nothing else. They do not go through `add`, "which would weigh it against the vote in the place again and might now choose the other way": of two prevotes in one place the one that counts is kept, and a vote that was waiting on a majority when it was put aside may find that majority among the votes read back and take the place it did not have. The set a restart holds would then differ from the one that was written, and the evidence found in it with it. The rounds reported are an empty set, for the reason `kept.ts` gives: "the proof may not have outlived the node that made it. One the chain has is refused by the pool when it is made again, which the node tells of the last blocks' evidence at start". No signature is verified (`kept.ts`, above). The log line `heights kept for evidence read back`, with the count, says it happened. If anything throws (a value that does not decode, a store error), whatever was read is dropped, a warning is logged, and the node starts as one with nothing kept: the heights are a help in finding evidence, and nothing the node decides depends on them.
+
+`toKept` is the one way consensus writes to the store, for the same reason: with no store it does nothing, and a write that throws is logged and goes no further, since "a write that fails must not stop a round". `endRound` is the round a height that is over ended in, the latest of the round this node was in, the round it decided in, and the round of the stored commit for the height (`keepHeight`, below, says why the third).
+
+```ts
+  /**
+   * The node is stopping with this height decided and applied and the next not begun, which is where it waits
+   * longest: the height is written as it would be kept, so that it is there when the node starts again. Called by
+   * stop(), by a decision whose block was still being applied when the node stopped, and by the node once nothing
+   * is being applied any more; written twice, the height is the same.
+   */
+  writeEnded(): void {
+    if (!this.hvs || this.d.getState().lastHeight < this.height) return;
+    const maxRound = this.endRound();
+    const within = (v: Vote) => v.round <= maxRound;
+    this.toKept((kept) => kept.save({ height: this.height, maxRound, heads: new Map([...this.heads].filter(([r]) => r <= maxRound)), votes: this.hvs.allVotes().filter(within), others: this.hvs.allAlternates().filter(within) }));
+  }
+
+  stop(): void {
+    if (this.running) this.writeEnded();
+    this.running = false;
+    for (const t of this.timers.values()) clearTimeout(t);
+    this.timers.clear();
+    if (this.deferredTimer) clearTimeout(this.deferredTimer);
+    this.deferredTimer = null;
+    this.deferredVotes.clear();
+    this.deferredCount = 0;
+  }
+```
+
+A height is written by `keepHeight` when the next one starts, and between deciding a block and starting the next height a node waits out the commit timeout, "which is where it waits longest"; a node stopped there would come back without the height it had just decided. `writeEnded` writes that height. Its condition says what "ended" is: there is a vote set, and the chain state already holds the block of the machine's height. The height is saved as `keepHeight` would save it, cut to the round it ended in, but by filtering copies instead of dropping rounds from the live sets.
+
+It is public and has three callers, because a stop can come at three moments. `stop()` calls it while the machine is still running, which covers a node stopped during the commit timeout. A node stopped while a decided block is being applied finds the chain state still one behind, and `stop()` writes nothing; the block's application goes on, and when it returns `decide` (below) finds the machine stopped and calls `writeEnded` itself. And the node calls it once more during its shutdown, after the executor is idle and before the store is closed ([chapter 8](08-node.md)), for a block that reached the store by another way than this machine's decision. "Written twice, the height is the same": `save` replaces what the height had.
+
+A node stopped in the middle of a height that is not decided writes nothing of it: what was voted there is not kept across a restart, and of that height a restarted validator holds only what it signed itself, in its sign-state record. A process that is killed runs none of this, and loses the height decided last as well.
 
 #### `startHeight`
 
@@ -520,23 +639,27 @@ Two getters: `isValidator` (a key is present and its address is in the current s
   }
 ```
 
-Before anything is reset, the height that is over is kept (`keepHeight`): its vote set, its validator set and what each round's proposer signed go into `past`, a map by height of `PastHeight` records, and heights more than `PAST_HEIGHTS_KEPT` behind the new one leave it.
+Before anything is reset, the height that is over is kept (`keepHeight`): its vote set, its validator set and what each round's proposer signed go into `past`, a map by height of `PastHeight` records, and heights more than `PAST_HEIGHTS_KEPT` behind the new one leave it. The same is then written to the store, if the node has one.
 
 ```ts
   /** Put the height that is over among the kept ones, cut to the round it ended in, and let go of the oldest. */
   private keepHeight(next: bigint): void {
-    // The round this node was in, and the round the height was committed in: block sync may have applied a block
-    // decided in a later round than this node reached.
-    const commit = this.d.getLastCommit();
-    const maxRound = Math.max(this.round, this.decided ? this.decidedRound : 0, commit && commit.height === this.height ? commit.round : 0);
+    const maxRound = this.endRound();
     this.hvs.dropRoundsAbove(maxRound);
     for (const r of this.heads.keys()) if (r > maxRound) this.heads.delete(r);
     this.past.set(this.height, { validators: this.validators, votes: this.hvs, maxRound, proposals: this.heads, proposedTwice: this.proposedTwice });
     for (const h of this.past.keys()) if (h + BigInt(PAST_HEIGHTS_KEPT) < next) this.past.delete(h);
+    const [height, hvs, heads] = [this.height, this.hvs, this.heads];
+    this.toKept((kept) => {
+      kept.save({ height, maxRound, heads, votes: hvs.allVotes(), others: hvs.allAlternates() });
+      kept.prune(next - BigInt(PAST_HEIGHTS_KEPT));
+    });
   }
 ```
 
 The round the height ended in bounds what is kept and what is taken in for it later: `dropRoundsAbove` forgets the vote sets of later rounds, which a single validator can create by voting up to `MAX_ROUND_AHEAD` rounds ahead, and `maxRound` refuses late votes for them. That round is the latest of three: the round this node was in, the round it decided in, and the round of the stored commit for the height. The third matters when block sync applied the height: the node may have sat in round 0 holding one validator's vote of round 5 while the rest of the network committed in round 5, and that vote's conflicting twin must still find it. What is kept of the proposals is `heads`, what each round's proposer is known to have signed (below), and the set of rounds already reported for two proposals moves with it. `startHeight` runs this only when the height has moved, which is every time but the first, and also when block sync moved it (`restart`).
+
+The last five lines are the store's half. `save` writes the height whole: the round it ended in, the heads, the votes in their places (`allVotes`), and the second votes of double signers (`allAlternates`); `prune` then deletes the heights that have just left the window, by the same bound as the loop above it. The locals are taken before the closure because `startHeight` replaces `this.hvs` and `this.heads` right after; `toKept` calls the closure at once, so this is care and not necessity. If `writeEnded` wrote the height already (a machine stopped and started again in one process), `save` replaces what it wrote. Both writes are synchronous, and a block of a hundred ML-DSA-44 validators makes the first about half a mebibyte (`kept.ts`, above).
 
 Everything per-height is then reset, `fetchRequested` included: the hashes in it are of blocks of the height that is over. The lock is the exception. For a new height `lockAt` answers null and the validator starts unlocked; for the height a restarted process finds itself in, it answers the lock the private validator wrote with the last precommit for a block, and the validator goes on bound by it. `test/amnesia.test.ts`, "takes its lock up again after a restart in the same height, and commits nothing else there", plants a precommit record with a lock on a block nobody holds, restarts a single-validator chain and watches it pass round after round without committing: it promised that block, and the alternative, committing the next proposal, is how a restart turns into a fork. The two buffers for the next height are emptied once their entries for this height are taken out, and `nextHeightVoteKeys` with them. The validator set is the one chain state says signs `lastHeight + 1`. The resume logic is review finding 5: a validator that had signed, say, a proposal at this height before crashing would, on restarting at round 0, build a block with a new timestamp and be refused by its own guard with no timeout armed. Resuming at `last.round + 1` sidesteps the round the guard owns. The regression test in `test/review.test.ts` plants a guard record for height `h+1`, round 0, and checks that the chain continues and that block `h+1` was committed in round 1 or later. Votes and proposals that arrived early for this height are then replayed. A proposal was buffered once its signature verified with the key of the validator its block names (`holdNextHeightProposal`, below) and is replayed through `handleProposal` with the peer it came from (by way of `proposalUnawaited`, below, since nothing here waits for it), which decides what could not be decided on arrival: whether that validator is the proposer of the proposal's round, and whether the block is valid. The votes were verified when buffered, against the set `validatorSetAtHeight` returned for their own height, and each buffer entry keeps the public key the signature verified under; replay accepts a vote only if that same key still holds the vote's index in the set this height actually uses. A vote verified against one set is thus never credited to whichever validator sits at that index in another.
 
@@ -780,6 +903,7 @@ Before the proposal is recorded the round is looked up once more, since two prop
     const first = heads.get(round);
     if (!first) {
       heads.set(round, second);
+      if (kept) this.toKept((k) => k.putHead(height, round, second));
       return true;
     }
     if (reported.has(round) || sameHead(first, second)) return false;
@@ -863,7 +987,7 @@ Before the proposal is recorded the round is looked up once more, since two prop
   }
 ```
 
-`recordHead` is given the head of every proposal whose signature verified with the key of its round's proposer: `polRound`, the block's hash and the signature, which is all the proposer signed. The first for a round becomes the round's head, and the answer is true. A later one that says something else (`sameHead`, a function at the end of the file), with the first, is `DuplicateProposalEvidence` against the proposer (`proposerOf`, also there, advances a copy of a set by the round), and once the pool holds the proof, or the proof waits for room there, the round is marked in `proposedTwice`, so that when the round has its proposal a third is not verified at all. If the proof is one the pool will never take, the round is left unmarked. It does not matter what else became of either proposal: the first may have been judged invalid, or dropped because its body did not match its header, and its signature was verified all the same, which is all the evidence needs. A second proposal is not passed on to peers, and the round keeps the proposal it had: the evidence travels by inventory. For a head of a height that is over, the heads, the reported rounds and the validator set are the kept ones, and a round the height never reached is ignored; that is the path of a proposal that was in verification when its height ended.
+`recordHead` is given the head of every proposal whose signature verified with the key of its round's proposer: `polRound`, the block's hash and the signature, which is all the proposer signed. The first for a round becomes the round's head, and the answer is true. A later one that says something else (`sameHead`, a function at the end of the file), with the first, is `DuplicateProposalEvidence` against the proposer (`proposerOf`, also there, advances a copy of a set by the round), and once the pool holds the proof, or the proof waits for room there, the round is marked in `proposedTwice`, so that when the round has its proposal a third is not verified at all. If the proof is one the pool will never take, the round is left unmarked. It does not matter what else became of either proposal: the first may have been judged invalid, or dropped because its body did not match its header, and its signature was verified all the same, which is all the evidence needs. A second proposal is not passed on to peers, and the round keeps the proposal it had: the evidence travels by inventory. For a head of a height that is over, the heads, the reported rounds and the validator set are the kept ones, and a round the height never reached is ignored; that is the path of a proposal that was in verification when its height ended. A first head that comes for a kept height is written to the store (`putHead`), one small entry beside the height `keepHeight` saved, so a restart does not forget a head that came late. That a round was marked as reported is not written (`kept.ts`, above): a node that starts again takes a second head for the round, verifies it and makes the proof again, which costs one verification and loses no proof. For the current height nothing is written here: `keepHeight` writes it whole when it ends.
 
 A proposer that signs two proposals for a round need not show both to anybody. It can send one to each of two nodes, and each node then holds one head and no proof. Where both proposals are valid, flooding brings them together: each node sends the proposal it took to all its peers, and a node that receives the other one beside its own makes the proof. Where one of them is not sent on, they used to stay apart: a proposal with an invalid block is recorded and not forwarded, one whose body does not match its header is dropped, one for a round that already decided on a fetched block is looked at for its signature only, and one whose height ended during verification is no proposal of anything any more. In each of these the node now sends the head. The rule is that a node sends on the first thing it learns a proposer signed for a round, as the proposal if its round takes it and as the head alone if not. Take two nodes that hold different heads for a round, and a path of connections between them that stood while the heads went round: somewhere on it two neighbours hold different heads, each of them sent its own to the other when it first held it (to every peer but the one it had it from, and that peer held it already), and so one of the two has seen both. A peer that connects later is handed the heads of the height its neighbour is in and those of the heights its neighbour kept (`messagesForPeer`, `pastHeads`), so two parts of a network that were apart while a proposer showed each a different proposal, and come together within the 16 heights kept, compare the two halves then: where the peer holds the same head it verifies nothing, where it holds another it makes the proof, and where it holds none it keeps the head and sends it on. What is handed over is the newest heights first and at most 64 heads, the number a node verifies at one time; parts that come together later than 16 heights, or after more rounds than that, hold the halves and do not compare them. The head is a `proposalHead` message, 2,474 bytes under ML-DSA-44 and 118 under secp256k1 ([chapter 6](06-p2p.md)), against a proposal that carries a block.
 
@@ -1140,14 +1264,16 @@ A vote for a kept height takes a shorter way:
     const { added, conflict } = kept.votes.add(v);
     if (conflict) this.report(makeDuplicateVoteEvidence(conflict, v));
     if (!added && !conflict) return;
+    // The place as the set holds it now: which of two votes counts there and which is put aside is the set's to say.
+    const { held, other } = kept.votes.place(v);
+    if (held) this.toKept((k) => k.putPlace(held, other));
     // Also for the second of two votes in one place: it is as signed as the first.
     for (const ev of faultsShown(kept.votes, kept.validators, v)) this.report(ev);
     if (!added) return;
     this.d.broadcastVote(v, fromPeer);
-  }
 ```
 
-It is added to the kept vote set, where a conflict is a double sign as in the current height, held against the other votes with `faultsShown` (the second of two in one place as well), and passed on to the peers if it is new. No rule runs and no commit is touched. Passing it on is what lets the two halves meet: a validator that shows one late vote to one node and a conflicting one to another has each of them relay what it was given, and each then holds both. The relay is bounded, because a kept vote set has one place a validator, type and round, and rounds past the last the height reached are refused.
+It is added to the kept vote set, where a conflict is a double sign as in the current height, held against the other votes with `faultsShown` (the second of two in one place as well), and passed on to the peers if it is new. A vote that changed the set, by taking a place or by being put aside as the second in one, has its place written to the store as the set now holds it: `place(v)` gives the vote that counts there and the one put aside, and `putPlace` writes both, or deletes the second if there is none. Consensus does not work out which of the two is which: "which of two votes counts there and which is put aside is the set's to say", and a late vote that counts at once can take the place from one that was waiting, so the vote just added is not always the one put aside. No rule runs and no commit is touched. Passing it on is what lets the two halves meet: a validator that shows one late vote to one node and a conflicting one to another has each of them relay what it was given, and each then holds both. The relay is bounded, because a kept vote set has one place a validator, type and round, and rounds past the last the height reached are refused.
 
 #### Signing: `signAndAddVote`, `prevote`, `precommit`
 
@@ -1401,7 +1527,11 @@ The paper: on the proposal for round `r'` and +2/3 precommits for `id(v)` in `r'
         return;
       }
     }
-    if (!this.running) return;
+    if (!this.running) {
+      // Stopped while the block was applied: stop() could not write a height that was not over yet.
+      this.writeEnded();
+      return;
+    }
     // Precommits that arrived while the block was being applied could not be stored then.
     this.d.updateCommit(h, this.hvs.precommits(r).toCommit(p.hash));
     this.decisionCount++;
@@ -1411,7 +1541,7 @@ The paper: on the proposal for round `r'` and +2/3 precommits for `id(v)` in `r'
   }
 ```
 
-The decision is recorded synchronously before the first await, so every later event sees `decided` and the rules stop. The commit is built from the precommits present now; the executor persists block and commit together. A `StaleHeightError` means block sync applied this height first and is harmless. Any other failure to apply a decided block, such as an application error or a storage error, is fatal: consensus stops rather than continue from a state it cannot persist, because voting on height `h+1` on top of an unpersisted `h` is how a validator ends up double signing after a restart. The second `updateCommit` is review finding 21: the executor's `updateCommit` ignores a height that is not yet `lastHeight`, so precommits that arrived during the await were accepted into the vote set but never stored; storing the current set again after the apply fixes that. Then the commit timeout, after which `startHeight` reads the new chain state and begins the next height.
+The decision is recorded synchronously before the first await, so every later event sees `decided` and the rules stop. The commit is built from the precommits present now; the executor persists block and commit together. A `StaleHeightError` means block sync applied this height first and is harmless. A machine stopped while the block was being applied goes no further once it returns, but first writes the height for evidence (`writeEnded`, above): "stop() could not write a height that was not over yet". Any other failure to apply a decided block, such as an application error or a storage error, is fatal: consensus stops rather than continue from a state it cannot persist, because voting on height `h+1` on top of an unpersisted `h` is how a validator ends up double signing after a restart. The second `updateCommit` is review finding 21: the executor's `updateCommit` ignores a height that is not yet `lastHeight`, so precommits that arrived during the await were accepted into the vote set but never stored; storing the current set again after the apply fixes that. Then the commit timeout, after which `startHeight` reads the new chain state and begins the next height.
 
 `status()` returns a snapshot (`height`, `round`, `step`, truncated hashes of the locked and valid blocks, `decisions`) "for logs and tests"; `test/sync.test.ts` reads `decisions` to show a validator deciding heights from fetched blocks.
 
@@ -1441,6 +1571,7 @@ The engine tests build several nodes in one process over the in-memory transport
 `test/recovery.test.ts`:
 
 - "a validator restarted from disk resumes with its state, key guard and app intact": node 0 runs with a data directory, is stopped, the others advance three heights, node 0 is rebuilt from disk at the stopped height with its application state, catches up, and within twenty heights its signature appears in a stored commit. The guard file is `priv_validator_state.bin` in that directory.
+- "a node restarted from disk still holds what the proposers of the last heights signed, and reports one that signed another": four validators and a full node with a data directory; at height 4 the full node is stopped and built again from its directory. After `start()` its `messagesForPeer().pastHeads` holds the head of the last block it had committed, which only the store of kept heights can have given it. Another proposal for the round of that head (the stored block with its time moved by a millisecond) is then signed with each of the four validators' keys and handed to the restarted node alone; only the one signed by the round's proposer verifies. Within thirty seconds every validator's application has been told of a `duplicateProposal` at that height, and of nothing else. The node is then restarted a second time and shown the same proposals: it still holds the height, its pool has nothing pending, and three heights later every application still has the one slash. A full node is the one restarted so that nothing in the case is about its own signing.
 - "double-sign evidence is built, included in a block, and handed to the app": two conflicting prevotes are forged with validator 3's key and fed to node 0's `handleVote`; the pool holds one item; every application receives the `misbehavior` for that height; the pool is empty afterwards (`markCommitted`).
 
 `test/review4.test.ts`, "lets go of pending and committed evidence and its inventory once it is too old, and bounds what waits": on a pool by itself, evidence for heights 3 and 4 is added (a second `add` of the first returns false) and `markCommitted` is given the evidence for height 3 and one for height 5 that was never pending; `held` is one pending, two committed, three in the inventory, and the height-5 evidence is refused by `add` and served by `hasHash`. `pruneIf` for heights up to 4 leaves one committed and one inventory entry, and `pruneIf(() => true)` leaves nothing. Evidence for height 6 is then added and `markCommitted` is given another pair of votes for the same offence: `held` is nothing pending, one committed and one in the inventory, the pair that waited is no longer served by `hasHash`, and `pruneIf(() => true)` again leaves nothing. Adding `MAX_PENDING + 10` pieces leaves `MAX_PENDING` pending and as many in the inventory.
@@ -1468,7 +1599,8 @@ The engine tests build several nodes in one process over the in-memory transport
 
 Known simplifications, from `DESIGN.md` section 10 and from reading the code:
 
-- Evidence is found in what a node holds: the votes and proposals of its height and of the 16 heights before it, in memory. A node that was restarted, or that joined later, holds nothing of the heights before, and the second half of a proof that arrives after 16 heights is dropped. A late vote for a round the height never reached is dropped too.
+- Evidence is found in what a node holds: the votes and proposals of its height and of the 16 heights before it. The second half of a proof that arrives after 16 heights is dropped, and so is a late vote for a round the height never reached. The 16 heights are written to the store and survive a clean restart, with these gaps: a height not yet decided when the node stops is not written, so of it a restarted node holds only what its own validator signed (the sign-state record); a process that is killed loses the height it decided last, which a clean stop would have written; a node that joined from a snapshot holds none from before its join; and a height whose validator set the node no longer has is not read back. What is read back is trusted as the node's own and not verified again. Which proposers were already reported is not kept, so after a restart a second proposal for a round already reported is verified and its proof made once more; the pool refuses it if one of the last 16 blocks carried it. Evidence committed more than 16 heights ago and gossiped again after a restart is unknown to the pool, and may be pooled and proposed again, until it is pruned by age; that was so before the heights were kept.
+- Keeping the heights costs a synchronous write of every vote of a height as it ends, about 2N votes a round for N validators: about 0.5 MiB a height for 100 ML-DSA-44 validators and one round. Nothing batches it with the block's own store transaction, and nothing compresses it.
 - A validator restarted without its sign-state record signs again where it signed before, and is now reported for it within those 16 heights. The record is the defence. The node holds a validator back from its start until it is level with the peers it has heard, which covers the heights those decided while it was away. It is held by what its first peers say, and again when a block reaches it by block sync while a peer that serves blocks is still above ([chapter 8](08-node.md)): one whose first peers are behind themselves is let go early and signs in the height it is in until the first such block, and one that comes back into the height it stopped in, with the others still in it, is level and signs.
 - A prevote that names a polka which never formed is punished only where +2/3 of the power prevoted something else in the round named, and on the assumption that less than a third signs twice; elsewhere it is only never counted. That evidence carries a vote for most of the set, and no node takes into its pool one that is larger than half a block less the builder's slack.
 - A proposer that sends different proposals for the same round to different peers is reported by a node that holds one and is sent the other, or its head. Two proposals held for the next height, before it starts, are not compared, and neither are their heads sent on then; a head for a height a node is not in and has not kept is dropped; and heads are sent when first held and to a peer that connects during their height or within the 16 heights kept after it, so nodes that meet later than that do not compare what they held.

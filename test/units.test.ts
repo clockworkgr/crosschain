@@ -158,7 +158,7 @@ describe('mempool', () => {
     expect(mp.size).toBe(1);
   });
 
-  it('holds no more bytes than its limit, and at a commit puts out the newest of what lowered limits have no room for', async () => {
+  it('holds no more bytes than its limit, and puts out the newest of what lowered limits have no room for, with no commit to wait for', async () => {
     // Each transaction is 'kNN=' and a value: 20 bytes.
     const t = (i: number) => tx(`k${String(i).padStart(2, '0')}=${'x'.repeat(16)}`);
     expect(t(0).length).toBe(20);
@@ -182,13 +182,17 @@ describe('mempool', () => {
     expect(mp.bytes).toBe(80);
     expect((await mp.addTx(t(5))).status).toBe('added');
 
-    // The limit lowered to three places, and with it to three tenths of the bytes: one transaction's worth. Nothing
-    // leaves until a block commits; then the oldest stays, the rest go, and only what stays is checked again.
+    // The limit lowered to three places, and with it to three tenths of the bytes: one transaction's worth. The
+    // oldest stays, the rest go without a block to wait for, and only what stays is checked again.
+    const evictions: number[] = [];
+    mp.on('evicted', (n) => evictions.push(n));
+    checked.length = 0;
     mp.setLimit(3);
     expect(mp.currentByteLimit).toBe(30);
-    expect(mp.size).toBe(5);
+    expect(await mp.update([])).toBe(0); // the pass the lowering started runs first, and leaves this one nothing
+    expect(evictions).toEqual([4]);
     checked.length = 0;
-    expect(await mp.update([])).toBe(4);
+    expect(await mp.update([])).toBe(0);
     expect(mp.list()).toEqual([t(1)]);
     expect(mp.bytes).toBe(20);
     expect(checked).toEqual(['k01']);
@@ -200,7 +204,12 @@ describe('mempool', () => {
     const few = new Mempool(new KvStoreApp(), { maxTxs: 4, maxBytes: 1_000 });
     for (let i = 0; i < 4; i++) expect((await few.addTx(t(i))).status).toBe('added');
     few.setLimit(2);
-    expect(await few.update([])).toBe(2);
+    await few.update([]);
+    expect(few.list()).toEqual([t(0), t(1)]);
+    // Raised or left where the pool fits, nothing is put out and no pass is started.
+    few.setLimit(4);
+    few.setLimit(2);
+    await few.update([]);
     expect(few.list()).toEqual([t(0), t(1)]);
   });
 

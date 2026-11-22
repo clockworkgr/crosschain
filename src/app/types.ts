@@ -69,7 +69,8 @@ export interface Application {
   checkTx(tx: Uint8Array, opts?: CheckTxOptions): Promise<CheckTxResult>;
   /**
    * Undo what checkTx applied since the last block, for an application that keeps a pending state. The mempool
-   * calls it after a commit when it has put transactions out, and then checks again what it still holds.
+   * calls it in every pass over what it holds, after a commit and when its limits are lowered, and then checks
+   * again what it still holds.
    */
   resetPending?(): void;
   finalizeBlock(req: FinalizeBlockRequest): Promise<FinalizeBlockResult>;

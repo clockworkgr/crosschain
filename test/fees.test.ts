@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { CoreApp } from '../src/app/core/app.ts';
 import { makeAuthority } from '../src/app/core/authority.ts';
 import { signedTxBytes, withFees } from '../src/app/core/client.ts';
+import { decodeVirtualData, HistoryKind } from '../src/app/core/history.ts';
 import { appGenesisBytes, authorityJson, DEFAULT_FEES, parseAppGenesis, type FeeScheduleJson, type StakingParametersJson } from '../src/app/core/genesis.ts';
 import { isCheapName } from '../src/app/core/names.ts';
 import { calculateFee, decodeTransaction, encodeOperationBody, encodeTransaction, type Operation, type OperationDraft } from '../src/app/core/tx.ts';
@@ -13,6 +14,7 @@ import { DEFAULT_SCHEME, keyPairFromSeed, publicKeySize, schemeName, type KeyPai
 import { InlineVerifier } from '../src/crypto/verifier.ts';
 import { objectId } from '../src/db/id.ts';
 import type { Genesis } from '../src/types/genesis.ts';
+import { txHash } from '../src/types/block.ts';
 import { seedFor } from './helpers.ts';
 
 const chainId = 'fees-test';
@@ -137,11 +139,11 @@ describe('fee schedule', () => {
     expect(r.txResults.map((t) => t.ok)).toEqual([true, true]);
     expect(app.balance(FAUCET_ID)).toBe(start - 3n * T(1) - 100n - 1000n - 250n);
     expect(app.dynamic().communityPool).toBe(pool + 100n + 1000n + 250n);
-    // A transaction that fails pays nothing, fee or not.
+    // A transaction that fails in a block pays what it states as well, and nothing else of it happens.
     const bad = rawTx(app, [{ ...priced, fee: 1000n, to: FAUCET_ID }]);
     const r2 = await block(app, [bad]);
     expect(r2.txResults[0]!.ok).toBe(false);
-    expect(app.balance(FAUCET_ID)).toBe(start - 3n * T(1) - 100n - 1000n - 250n);
+    expect(app.balance(FAUCET_ID)).toBe(start - 3n * T(1) - 100n - 1000n - 250n - 1000n);
     // Zero is a valid price: a free chain charges nothing and moves nothing to the pool.
     const free = makeApp(genesisWith({ scale: 0 }));
     await block(free);
@@ -150,6 +152,84 @@ describe('fee schedule', () => {
     expect(r3.txResults[0]!.ok).toBe(true);
     expect(free.balance(FAUCET_ID)).toBe(before - T(1));
     expect(decodeTransaction(tx(free, [transfer(T(1))])).operations[0]!.fee).toBe(0n);
+  });
+
+  it('charges a transaction that fails in a block its fees, once, and only one its signers agreed to and can pay', async () => {
+    const app = makeApp();
+    await block(app);
+    const charged = /; its fees were charged$/;
+    const state = () => ({ faucet: app.balance(FAUCET_ID), opA: app.balance(OP_ID(0)), pool: app.dynamic().communityPool });
+    const start = state();
+    const total = (s: ReturnType<typeof state>) => s.faucet + s.opA + s.pool;
+
+    // More than the faucet has: the transfer fails, the fee is taken and goes to the pool.
+    const entries = (id: bigint) => app.accountHistory(id, 0n, 1).total;
+    const had = entries(FAUCET_ID);
+    const tooMuch = tx(app, [transfer(T(20_000))]);
+    expect((await app.checkTx(tooMuch)).error).toMatch(/insufficient CORE$/); // a check charges nothing and says nothing of it
+    const r = await block(app, [tooMuch]);
+    expect(r.txResults[0]).toEqual({ ok: false, error: expect.stringMatching(charged) });
+    expect(r.txResults[0]!.error).toMatch(/insufficient CORE/);
+    expect(state()).toEqual({ faucet: start.faucet - 100n, opA: start.opA, pool: start.pool + 100n });
+    // It is recorded like one that succeeded: a block that carries it again charges nothing more, and no check admits it.
+    const again = await block(app, [tooMuch]);
+    expect(again.txResults[0]).toEqual({ ok: false, error: 'duplicate transaction' });
+    expect((await app.checkTx(tooMuch)).error).toBe('duplicate transaction');
+    expect(state()).toEqual({ faucet: start.faucet - 100n, opA: start.opA, pool: start.pool + 100n });
+    // The payer's history has the charge, under the transaction's hash; the operation that failed is not in it.
+    const last = app.accountHistory(FAUCET_ID, 0n, 1, true).entries[0]!;
+    expect(last.kind).toBe(HistoryKind.failedFee);
+    expect(decodeVirtualData(last.kind, last.data)).toEqual({ amount: 100n });
+    expect(toHex(last.txHash!)).toBe(toHex(txHash(tooMuch)));
+    expect(entries(FAUCET_ID)).toBe(had + 1n); // that entry and no other, for the two blocks that carried it
+    expect(app.accountHistory(OP_ID(0), 0n, 1, true).entries[0]?.kind).not.toBe(HistoryKind.failedFee);
+
+    // Two payers, the second operation failing: each pays what its operation states, and the first operation is undone.
+    const before = state();
+    const two = tx(app, [transfer(T(1)), { type: 'transfer', from: OP_ID(0), to: FAUCET_ID, asset: CORE, amount: T(5000) }], [faucet, ops[0]!]);
+    const r2 = await block(app, [two]);
+    expect(r2.txResults[0]!.error).toMatch(charged);
+    expect(state()).toEqual({ faucet: before.faucet - 100n, opA: before.opA - 100n, pool: before.pool + 200n });
+    expect(app.accountHistory(OP_ID(0), 0n, 1, true).entries[0]!.kind).toBe(HistoryKind.failedFee);
+
+    // One payer for two operations, the first of which succeeds before the second fails: one entry for what both
+    // state, and nothing of the first operation, in the state or in the history of either account it named.
+    const mid = state();
+    const [hadFaucet, hadOpA] = [entries(FAUCET_ID), entries(OP_ID(0))];
+    const r3 = await block(app, [tx(app, [transfer(T(1)), transfer(T(20_000))])]);
+    expect(r3.txResults[0]!.error).toMatch(charged);
+    expect(state()).toEqual({ faucet: mid.faucet - 200n, opA: mid.opA, pool: mid.pool + 200n });
+    expect([entries(FAUCET_ID), entries(OP_ID(0))]).toEqual([hadFaucet + 1n, hadOpA]);
+    const both = app.accountHistory(FAUCET_ID, 0n, 1, true).entries[0]!;
+    expect([both.kind, decodeVirtualData(both.kind, both.data)]).toEqual([HistoryKind.failedFee, { amount: 200n }]);
+
+    // Not charged, and so free to come again: a fee the payer cannot cover, a fee under the schedule, a transaction
+    // out of its time, and one its payer never signed.
+    const [priced] = withFees([transfer(T(1))], app.feeSchedule()) as [Operation];
+    const held = state();
+    const notCharged: [Uint8Array, RegExp][] = [
+      [rawTx(app, [{ ...priced, fee: T(20_000) }]), /insufficient CORE$/],
+      [rawTx(app, [{ ...priced, fee: 99n }]), /the schedule requires 100$/],
+      [signedTxBytes(chainId, { expiration: app.dynamic().time + 500n, operations: [priced] }, [faucet]), /^transaction expired$/],
+      [tx(app, [transfer(T(1))], [alice]), /no required authority contains$/],
+      // All or nothing: the first payer could pay, the second cannot, and neither does.
+      [rawTx(app, [priced, { ...priced, from: OP_ID(0), to: FAUCET_ID, fee: T(5000) } as Operation], [faucet, ops[0]!]), /insufficient CORE$/],
+    ];
+    for (const [bytes, why] of notCharged) {
+      for (let i = 0; i < 2; i++) {
+        const res = await block(app, [bytes]);
+        expect(res.txResults[0]!.ok).toBe(false);
+        expect(res.txResults[0]!.error).toMatch(why);
+      }
+    }
+    expect(state()).toEqual(held);
+    expect(total(state())).toBe(total(start)); // nothing made or lost by any of it
+
+    // On a chain whose fees are zero there is nothing to charge and nothing is kept of the failure.
+    const free = makeApp(genesisWith({ scale: 0 }));
+    await block(free);
+    const failing = tx(free, [transfer(T(20_000))]);
+    for (let i = 0; i < 2; i++) expect((await block(free, [failing])).txResults[0]).toEqual({ ok: false, error: expect.stringMatching(/insufficient CORE$/) });
   });
 
   it('changes the schedule by validator proposal, and a transaction priced under the old schedule fails rather than paying more', async () => {

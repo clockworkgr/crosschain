@@ -8,6 +8,8 @@ import type { KvStoreApp } from '../src/app/kvstore.ts';
 import { Reader } from '../src/codec/reader.ts';
 import { encode } from '../src/codec/writer.ts';
 import { Consensus, MAX_DEFERRED_VOTES_PER_PEER, MAX_HEADS_VERIFYING, PAST_HEIGHTS_KEPT, VOTES_PER_PEER_SECOND, faultsShown } from '../src/consensus/consensus.ts';
+import { KvKeptHeights, type KeptHeights } from '../src/consensus/kept.ts';
+import { MemoryKv } from '../src/store/kv.ts';
 import { EvidencePool, evidenceBytes, verifyEvidence } from '../src/consensus/evidence.ts';
 import { MemorySignStateStore, PrivValidator } from '../src/consensus/privval.ts';
 import { HeightVoteSet } from '../src/consensus/votes.ts';
@@ -49,7 +51,7 @@ const pre = (i: number, round: number, hash: Uint8Array | null, polRound = -1, s
  * One validator's state machine at height 1 with the three others played by the test, as in amnesia.test.ts: the
  * validator has power 1 beside three of power 10, and no timeout is short enough to fire.
  */
-function machine(verify: Verifier = verifier) {
+function machine(verify: Verifier = verifier, kept?: KeptHeights) {
   const mine = keys[0]!;
   let synced: Commit | null = null;
   const clock = { now: BigInt(Date.now()) };
@@ -75,6 +77,7 @@ function machine(verify: Verifier = verifier) {
     signingHeld: () => hold.why,
     verifier: verify,
     evidencePool: pool,
+    kept,
     broadcastProposal: (p) => void sent.proposals.push(p),
     broadcastVote: () => {},
     broadcastProposalHead: (height, round, head, except) => void sent.heads.push({ height, round, head, except }),
@@ -739,6 +742,141 @@ describe('a height that is over', () => {
     pool.pruneIf((e) => evidenceHeight(e) === 8n);
     expect([pool.size, pool.bytes]).toEqual([0, 0]);
     expect(EvidencePool.MAX_PENDING_BYTES).toBe(32 * 1024 * 1024);
+  });
+
+  it('is written to the store as it is kept, and a node that starts again holds it against what comes then', async () => {
+    // The store by itself: a height whole, what comes for it afterwards, and the heights let go of.
+    const kv = new MemoryKv();
+    const store = new KvKeptHeights(kv);
+    const vote = (height: bigint, round: number, i: number, fill: number, type: VoteType = VoteType.Prevote) => signedVote({ type, height, round, blockHash: block(fill), polRound: -1, validatorIndex: i }, keys[i]!);
+    const h1 = head(keys[0]!, 3n, 0, -1, block(1));
+    store.save({ height: 3n, maxRound: 1, heads: new Map([[0, h1]]), votes: [vote(3n, 0, 0, 1), vote(3n, 1, 2, 1, VoteType.Precommit)], others: [vote(3n, 0, 0, 2)] });
+    store.save({ height: 2n, maxRound: 0, heads: new Map(), votes: [vote(2n, 0, 1, 5)], others: [] });
+    store.putPlace(vote(3n, 1, 3, 4), vote(3n, 1, 3, 6));
+    store.putHead(3n, 1, head(keys[1]!, 3n, 1, 0, block(3)));
+    store.putPlace(vote(9n, 0, 0, 1), null); // of a height never written whole: not read back
+    const [two, three, ...rest] = new KvKeptHeights(kv).load();
+    expect(rest).toEqual([]);
+    expect(two).toEqual({ height: 2n, maxRound: 0, heads: new Map(), votes: [vote(2n, 0, 1, 5)], others: [] });
+    expect(three!.maxRound).toBe(1);
+    expect(three!.heads).toEqual(new Map([[0, h1], [1, head(keys[1]!, 3n, 1, 0, block(3))]]));
+    expect(three!.votes).toEqual([vote(3n, 0, 0, 1), vote(3n, 1, 3, 4), vote(3n, 1, 2, 1, VoteType.Precommit)]);
+    expect(three!.others).toEqual([vote(3n, 0, 0, 2), vote(3n, 1, 3, 6)]);
+    // A place written again holds what it is given: another vote in it, and nothing put aside any more.
+    store.putPlace(vote(3n, 1, 3, 6), null);
+    store.putPlace(vote(3n, 0, 0, 2), vote(3n, 0, 0, 1));
+    const again = store.load()[1]!;
+    expect(again.votes).toEqual([vote(3n, 0, 0, 2), vote(3n, 1, 3, 6), vote(3n, 1, 2, 1, VoteType.Precommit)]);
+    expect(again.others).toEqual([vote(3n, 0, 0, 1)]);
+    // Written again, a height holds what it is given and nothing from before; pruned, the heights below are gone.
+    store.save({ height: 3n, maxRound: 0, heads: new Map(), votes: [], others: [] });
+    store.prune(3n);
+    expect(store.load()).toEqual([{ height: 3n, maxRound: 0, heads: new Map(), votes: [], others: [] }]);
+
+    // A set of votes read back holds each place as it was held, whatever adding the same votes afresh would make
+    // of it. Four validators of equal power; validator 3's prevotes of round 2 are the place in question.
+    {
+      const cite = (i: number, round: number, fill: number, polRound: number) => pre(i, round, block(fill), polRound);
+      const live = new HeightVoteSet(7n, equal);
+      const [A, B, C] = [cite(3, 2, 1, 0), cite(3, 2, 2, 1), pre(3, 2, block(3))];
+      // A names round 0 and waits; B, which names round 1 and waits too, is put aside.
+      live.add(A);
+      live.add(B);
+      expect(live.place(A)).toEqual({ held: A, other: B });
+      // Round 1 then has +2/3 for B's block. B stays aside: the place was taken.
+      const quorum = [0, 1, 2].map((i) => pre(i, 1, block(2)));
+      for (const v of quorum) live.add(v);
+      expect(live.place(A)).toEqual({ held: A, other: B });
+      // Added afresh in the order a store gives them, B would find its majority there and take the place.
+      const afresh = new HeightVoteSet(7n, equal);
+      for (const v of [...quorum, A, B]) afresh.add(v);
+      expect(afresh.place(A).held).toEqual(B);
+      const back = new HeightVoteSet(7n, equal);
+      back.restore([...quorum, A], [B]);
+      expect(back.place(A)).toEqual({ held: A, other: B });
+      // A third vote for the place, one that names no round and so counts at once, takes it from the one that waits;
+      // what is put aside stays. The place is written as the set then holds it, and read back the same.
+      live.add(C);
+      expect(live.place(C)).toEqual({ held: C, other: B });
+      const places = new KvKeptHeights(new MemoryKv());
+      places.save({ height: 7n, maxRound: 2, heads: new Map(), votes: [...quorum, A], others: [B] });
+      places.putPlace(live.place(C).held!, live.place(C).other);
+      const read = places.load()[0]!;
+      const reread = new HeightVoteSet(7n, equal);
+      reread.restore(read.votes, read.others);
+      expect(reread.place(C)).toEqual({ held: C, other: B });
+      expect(reread.allVotes().length).toBe(live.allVotes().length);
+    }
+
+    // A machine keeps height 1 with one proposal and one prevote in it, and stops.
+    const kept = new KvKeptHeights(new MemoryKv());
+    const m = machine(verifier, kept);
+    const now = BigInt(Date.now());
+    m.consensus.start();
+    const proposer = m.proposerOf(0);
+    const [D, E] = [m.make(0, now), m.make(0, now + 1n)];
+    const voter = keys[1]!;
+    const prevote = (hash: Uint8Array) => signedVote({ type: VoteType.Prevote, height: 1n, round: 0, blockHash: hash, polRound: -1, validatorIndex: m.set.indexOf(voter.address) }, voter);
+    await m.propose(0, D, -1);
+    await m.consensus.handleVote(prevote(blockHash(D)), 'peer');
+    m.sync(0, blockHash(D));
+    // A vote that comes for it once it is over is written too.
+    const late = keys[2]!;
+    const latePrevote = (hash: Uint8Array) => signedVote({ type: VoteType.Prevote, height: 1n, round: 0, blockHash: hash, polRound: -1, validatorIndex: m.set.indexOf(late.address) }, late);
+    await m.consensus.handleVote(latePrevote(blockHash(D)), 'peer');
+    m.consensus.stop();
+    expect(m.pool.list()).toEqual([]);
+
+    // Another machine on the same store, started where the first stopped: it holds what the first held, and the
+    // other proposal for the round, another prevote of the validator and another of the late one are each the
+    // second half of a proof. One started without the store holds nothing, and nothing comes of the same three.
+    for (const [with_, expected] of [[kept, ['proposal', 'vote', 'vote']], [undefined, []]] as const) {
+      const o = machine(verifier, with_);
+      try {
+        o.sync(0, blockHash(D));
+        o.consensus.start();
+        expect(o.consensus.messagesForPeer().pastHeads).toEqual(with_ ? [{ height: 1n, round: 0, head: head(proposer, 1n, 0, -1, blockHash(D)) }].map((h) => ({ ...h, head: expect.objectContaining({ blockHash: blockHash(D) }) })) : []);
+        await o.consensus.handleProposalHead(1n, 0, head(proposer, 1n, 0, -1, blockHash(E)), 'peer');
+        await o.consensus.handleVote(prevote(blockHash(E)), 'peer');
+        await o.consensus.handleVote(latePrevote(blockHash(E)), 'peer');
+        expect(o.pool.list().map((e) => (e.kind === 'duplicateProposal' ? 'proposal' : e.kind === 'duplicateVote' ? 'vote' : e.kind)).sort()).toEqual([...expected].sort());
+      } finally {
+        o.consensus.stop();
+      }
+    }
+    // Votes that come late for one place, through consensus: one that waits on a round it names, one that counts
+    // at once and takes the place, and a third that changes nothing. What is written is the place as the set
+    // holds it, and a machine started on the store holds it the same.
+    {
+      const store = new KvKeptHeights(new MemoryKv());
+      const q = machine(verifier, store);
+      q.consensus.start();
+      const block0 = q.make(0, now + 2n);
+      q.sync(2, blockHash(block0));
+      const x = keys[3]!;
+      const of = (hash: Uint8Array, polRound: number) => signedVote({ type: VoteType.Prevote, height: 1n, round: 2, blockHash: hash, polRound, validatorIndex: q.set.indexOf(x.address) }, x);
+      const [waits, counts, third] = [of(block(1), 0), of(block(2), -1), of(block(3), 1)];
+      for (const v of [waits, counts, third]) await q.consensus.handleVote(v, 'peer');
+      q.consensus.stop();
+      const written = store.load()[0]!;
+      expect(written.votes).toEqual([counts]);
+      expect(written.others).toEqual([waits]);
+      const back = new HeightVoteSet(1n, q.set);
+      back.restore(written.votes, written.others);
+      expect(back.place(counts)).toEqual({ held: counts, other: waits });
+    }
+
+    // That the proposer was reported is not written, since the proof itself is not: a third machine, whose pool is
+    // empty, makes it again from the same two heads rather than turn the second away.
+    const p = machine(verifier, kept);
+    try {
+      p.sync(0, blockHash(D));
+      p.consensus.start();
+      await p.consensus.handleProposalHead(1n, 0, head(proposer, 1n, 0, -1, blockHash(E)), 'peer');
+      expect(p.pool.list().map((e) => e.kind)).toEqual(['duplicateProposal']);
+    } finally {
+      p.consensus.stop();
+    }
   });
 
   it('hands a peer that connects what its proposers signed, the newest height first and no more than the peer verifies at a time', async () => {

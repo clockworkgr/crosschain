@@ -87,7 +87,9 @@ which the mempool already uses.
 The chain store gains `'x' || segment u64 || txHash || height u64 -> (height u64,
 index u32, ok u8, error string)`, written by the executor in the same transaction as
 the block. The segment is the height divided by 32 (`TX_SEGMENT_BLOCKS`). A
-transaction that failed can be included again, so one hash can have several entries,
+transaction that failed can be included again (under the core application only one
+that was not charged its fees: a charged one is recorded and fails as a duplicate from
+then on, FEES.md section 3), so one hash can have several entries,
 one per block that carries it: `txLocations(hash)` lists every block still held that
 carries the transaction, oldest first, and `txLocation(hash)` is the block it
 succeeded in if there is one, else the newest. Within one block a hash is indexed
@@ -190,7 +192,9 @@ application's own store, next to the objects:
 - `entry = { height, position (u32, 0xffffffff for a virtual entry made outside a transaction; `unjail`'s, made inside one, keeps that transaction's position, hash and operation index), opIndex (u32),
   kind (u8), txHash (option), data (bytes) }` where `data` is the encoded operation,
   or the encoded virtual operation. There is no result in the entry: every recorded
-  operation succeeded.
+  operation succeeded. A transaction that failed in a block and paid its fees
+  (FEES.md section 3) leaves no operation entries, only a `failedFee` entry for each
+  payer.
 - Accounts named by an operation: transfer from and to; accountCreate registrar and
   the new account; accountUpdate account; assetCreate and assetIssue issuer, and the
   recipient of an issue; validatorCreate and validatorUpdate operator;
@@ -201,7 +205,10 @@ application's own store, next to the objects:
   a slash on evidence of any kind and false for downtime), `jail`, `unjail`,
   `tombstone` to the operator, `unbondingMatured { validator, tokens }` and
   `redelegationMatured` to the delegator, `forcedUnbond { validator, tokens }` to
-  each delegator of a tombstoned validator. Rewards are recorded per payment to a
+  each delegator of a tombstoned validator, `failedFee { amount }` (kind 9) to each
+  account that paid fees for a transaction that failed in a block: one entry for a
+  payer, with the sum of what its operations stated, the transaction's hash and its
+  position in the block. Rewards are recorded per payment to a
   validator, not per delegator: a delegator's share is implicit in the exchange rate. A
   proposer that also signed the previous commit gets two entries in the block, one for
   the bonus and one for its share as a signer.
@@ -392,7 +399,9 @@ is not the core one.
 
 - `block`: height, hash, time, transaction count, the count of failed transactions,
   app hash, proposer address.
-- `tx`: hash, height, index, ok, error; filtered to one hash when asked.
+- `tx`: hash, height, index, ok, error; filtered to one hash when asked. The error of
+  a transaction that failed and paid its fees ends with `; its fees were charged`, here
+  as in the `tx` method, `broadcastTx` in `commit` mode and a result proof.
 - `account`: an account's new history entries; filtered by account.
 - `validatorSet`: height and the updates the application emitted.
 
@@ -665,7 +674,9 @@ after its height, for a round the kept height holds nothing for, has its head re
 and sent on in the same way. Heads go to the peers connected when they are first held,
 and a peer that connects is handed those of the current height and of the 16 heights
 kept after they are over (the newest first, 64 at most), so nodes that were apart
-during a height compare what they held when they meet within those; later they do not. With what the node holds for the round it is the evidence, which then travels
+during a height compare what they held when they meet within those; later they do not.
+A node that was stopped and started again in between still holds them: the kept heights
+are written to its store (`src/consensus/kept.ts`) and read back at the start. With what the node holds for the round it is the evidence, which then travels
 as above.
 
 ### 4.5 Immediate block fetch
@@ -841,7 +852,7 @@ peers catches up a node started some 45 blocks late, and a node retaining ten
 blocks prunes behind that window (with the evidence window switched off, since it
 would otherwise keep every block); evidence created on one node reaches a proposer
 that never saw the votes; a node with +2/3 precommits and no proposal decides the
-height from a fetched block. `test/review5-net.test.ts` (20 cases) covers the peer
+height from a fetched block. `test/review5-net.test.ts` (23 cases) covers the peer
 layer (one success per outbound dial, a refused connection left open for the
 rejection to leave, nothing sent on a connection that opened after a stop and no
 refused connection or timer left behind, no wait on a connection that closed

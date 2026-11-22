@@ -1,11 +1,11 @@
 # 15. The tests
 
 `npm test` runs `vitest run` (the `test` script in `package.json`) over every file matching
-`test/**/*.test.ts`: thirty-three files, 337 cases, about 12,000 lines counting the shared harness
+`test/**/*.test.ts`: thirty-three files, 342 cases, about 12,000 lines counting the shared harness
 in `test/helpers.ts` and the setup file. The whole suite takes about two minutes under the
 default ML-DSA-44 keys; nearly all of that time is the network scenarios, which run real
 consensus timers. The same suite runs
-on the chain's other signature scheme with `CHAIN_SCHEME=secp256k1 npm test` (336 passing and
+on the chain's other signature scheme with `CHAIN_SCHEME=secp256k1 npm test` (341 passing and
 one skipped, the case that is about ML-DSA signing): every testnet and application genesis the
 suites build names the scheme `DEFAULT_SCHEME` resolves to ([chapter 2](02-crypto.md)), and
 every key is derived with it. It also runs with the object database's accelerators turned off
@@ -29,7 +29,7 @@ the external review and the later cases of the same kind, `review2` five more th
 span several layers, and `review3` the twelve regressions of the review of the paging and
 scheme work (the memory guard, the node and the signature schemes), which this chapter lists
 by title at the end of the suites, `review4` thirteen cases, most for the items the first review
-noted and left, and the four `review5` files 75 cases for failures and unusual callers at the
+noted and left, and the four `review5` files 78 cases for failures and unusual callers at the
 edges of every layer: `review5-net` the peer layer, sync, consensus intake and the mempool,
 `review5-node` the node, the executor and the block store, `review5-app` the application, the
 object database and the codec, and `review5-rpc` the RPC server, the keystore, the command
@@ -461,16 +461,21 @@ same bytes again are `'seen'`, `bad` (no `=`) is `'invalid'`, 100 bytes is `'too
 `b=2` is `'added'`. `reap(1_000_000)` returns `['a=1', 'b=2']` in arrival order; `reap(8)` fits
 only one. After `update([tx('a=1')])`, the committed transaction is gone and `size` is 1.
 
-**`it('holds no more bytes than its limit, and at a commit puts out the newest of what lowered limits have no room for')`**.
+**`it('holds no more bytes than its limit, and puts out the newest of what lowered limits have no room for, with no commit to wait for')`**.
 A `Mempool` of ten places and 100 bytes over the key-value application, whose `checkTx` is
 wrapped to note what it is asked. Five transactions of 20 bytes are `added` and the pool's
 `bytes` is 100: with half its places free it is full, `accepting` is false, and a sixth is
 answered `full` without the application being asked. `update` with the first as committed
 leaves 80 bytes and the sixth is `added`. `setLimit(3)` makes `currentByteLimit` 30, one
-transaction's worth, and leaves the five in the pool. The next `update([])` returns 4: the
+transaction's worth, and starts a pass over the pool by itself, with no block committed. The
+test cannot await that pass, so it awaits an `update([])` of its own, which runs behind it and
+returns 0, having nothing left to put out; by then a listener on the pool's `evicted` event
+has been called once, with 4. A second `update([])` returns 0 as well: the
 oldest transaction is the pool, 20 bytes, and it alone was checked again. One that was put out
 is not `seen`, and with the limit back at ten it is `added`. A second pool of four places and
-bytes to spare is lowered to two places, and `update` leaves its two oldest.
+bytes to spare is lowered to two places and, after an `update`, holds its two oldest; raised
+to four and lowered to two again, where what it holds fits, it starts no pass and still holds
+them.
 
 **`it('remembers the last transactions it saw, the newest taking the oldest one\'s place')`**.
 A `Mempool` with `cacheSize: 3`. Three transactions are `'added'` and then committed through
@@ -1179,9 +1184,9 @@ set to 3; the commit two heights later has three signature slots.
 
 ### test/recovery.test.ts
 
-Three tests on what survives a restart, on how a block reaches the store and on evidence
-([05](05-mempool-executor.md), [04](04-consensus.md)), the first and the last on the key-value
-application and the second on the core application.
+Four tests on what survives a restart, on how a block reaches the store and on evidence
+([05](05-mempool-executor.md), [04](04-consensus.md)), the third on the core application and
+the others on the key-value application.
 
 **`it('a validator restarted from disk resumes with its state, key guard and app intact')`**.
 Node 0 alone gets a data directory. After a transaction lands, node 0 stops at `stoppedAt`; the
@@ -1191,6 +1196,30 @@ back from LMDB and `app.json`. After starting it catches up five heights, and wi
 a commit on node 1 carries its signature at its index: the restarted validator is voting again,
 which it could only do if its sign state (the double-sign guard, `priv_validator_state.bin`)
 came back consistent with what it had signed. Its block at the catch-up height matches node 1's.
+
+**`it('a node restarted from disk still holds what the proposers of the last heights signed, and reports one that signed another')`**.
+Four validators and a fifth node without a key, which alone gets a data directory and is the
+one stopped, so that nothing in the case is about its own signing. At height 4 it is stopped
+and `net.makeNode(4, { dataDir })` reopens it. `late` is the last height it had committed and
+`stored` its block of that height. After `start()`, `consensus.messagesForPeer().pastHeads`
+has a head for `late` with that block's hash: the new `Consensus` holds a height it never
+went through, read back from the `kept` store of the node's LMDB environment
+([chapter 4](04-consensus.md), `restoreKept`). The test then makes a second
+proposal for the same height and the round of that restored head: the stored block with its
+time one millisecond later. Whose round that was is left to the node to say: the block's
+`proposerAddress` would not do, since the block may be one an earlier round's proposer made
+and a later round proposed again. So the proposal is signed with each of the four
+validators' keys in turn and each copy is handed to the restarted node alone, with no peer
+named; only the one signed by the proposer of the round verifies.
+Within 30 s every validator's application has a `slashed` entry of kind `duplicateProposal`
+at `late`, and each has exactly one entry. The node is then stopped and reopened a second
+time and shown the same four proposals: `pastHeads` still has `late`, the evidence pool has
+nothing pending (a proof made again is refused, the node having told the pool at its
+start what the last blocks carried, `knowCommittedEvidence`), and after three more heights
+every application still has exactly one slash. In the first restart the restarted node held the
+first head, made the evidence from the second, and the evidence went the usual way through
+gossip and a block. Without the store the second proposal would have been for a height the
+node knows nothing of, and dropped.
 
 **`it("saves a block and the application's state in one store transaction when the node holds the application, and in two otherwise")`**.
 The executor saves a block and has the application commit inside one transaction of the
@@ -1207,9 +1236,11 @@ least six writes were made inside a transaction, there were exactly half as many
 as such writes, and they alternate `chain inside`, `app inside`, the chain's writes first, as
 the persistence order has them. Exactly one application write was made outside a transaction,
 the one that stored genesis. Then with a `CoreApp` constructed by the test over a separate
-`MemoryKv`: the environment saw no transaction at all, and every write it saw, at least three,
-is `chain alone`, since that application's store is not in the environment and the executor
-was given no `transaction`. In memory the two orders leave the same state, which is why the
+`MemoryKv`: the environment saw no transaction at all, and every write it saw but those to
+the `kept` store, at least three, is `chain alone`, since that application's store is not in the environment and the executor
+was given no `transaction`. The heights consensus keeps for evidence are written between
+blocks and in neither run as part of one: every write to `kept` in either run is `kept alone`,
+and the first run made at least one. In memory the two orders leave the same state, which is why the
 test looks at the calls; on LMDB the first is one flush to the device per block and the second
 two.
 
@@ -1419,13 +1450,13 @@ to the transfer's.
 
 ### test/app.test.ts
 
-Twenty-three unit tests on `CoreApp` ([11](11-application.md)) with no network: one genesis
+Twenty-four unit tests on `CoreApp` ([11](11-application.md)) with no network: one genesis
 validator, a faucet with one billion base units, zero inflation and no block reward, so every
 balance is predictable. `block(app, txs)` calls `finalizeBlock` then `commit` with
 `blockTime(h) = genesisTime + 1000n * h`. `tx(ops, keys, expiration)` signs with
 `DEFAULT_FEES` and an expiration a minute after genesis. `FEES` holds what the default schedule
 charges for a transfer and for registering the premium name `alice`. `withAlice()` is the common
-fixture: alice registered at height 1 and paid 5,000 at height 2. Twelve cases under
+fixture: alice registered at height 1 and paid 5,000 at height 2. Thirteen cases under
 `describe('core application')` cover the account and asset layer; six more under
 `describe('core application: index entries in the store')` cover what the application writes
 for the database's index and tree tiers and how it reopens from them.
@@ -1472,7 +1503,25 @@ transaction is now `/expired/` rather than duplicate: forgotten, but still unrep
 transfers that each spend 3,000 of alice's 5,000. `checkTx(t1)` is `ok`; `checkTx(t2)` is
 `/insufficient CORE/`, because admission runs against a pending session that already holds
 `t1`; the committed balance is still 5,000. After an empty block the pending view resets and
-`t2` passes on its own. A block with both gives `[true, false]`.
+`t2` passes on its own. A block with both gives `[true, false]`. The second failed in a
+block, signed and authorised, so it pays its fee all the same: its error matches
+`/insufficient CORE; its fees were charged$/` and alice's balance is 5,000 less the 3,000 and
+two transfer fees.
+
+**`it('keeps in the mempool a transaction checked between a block and the pass over the pool that follows it')`**.
+A `Mempool` over the application of `withAlice()`, and `send(n)`, a transfer of 100 from
+alice with an expiration of its own so that each is a different transaction. `send(1)` is
+`added`. Then `block(app, [])` finalizes and commits an empty block on the application while
+the pool is told nothing, which is the state a node is in between `finalizeBlock` and the
+executor's call of `update`; `send(2)` is `added` in that gap, and so applied to the pending
+state the application opened after the block. `pool.update([])` follows, and the pool still
+lists both, in order. Before the pool asked for the pending state to be begun again in every
+pass, the recheck met `send(2)` already applied there, the application answered
+`duplicate transaction`, and the pool dropped it ([chapter 5](05-mempool-executor.md)). The
+rest shows the pending state holds each of the two once: a third transfer, of everything
+alice has left after the two and three fees, is `added`, which it would not be had either
+been applied twice, and a fourth of one unit is `/insufficient CORE/`. A block of the pool's
+three gives `[true, true, true]` and leaves alice with nothing.
 
 **`it('creates and issues user assets up to the max supply')`**. `assetCreate ALICE` is
 `/insufficient CORE/` until alice is funded; then the asset is `4.1`. The faucet trying to issue
@@ -1909,7 +1958,7 @@ the final set.
 
 ### test/fees.test.ts
 
-Four tests on the fee schedule of [FEES.md](../../FEES.md) ([11](11-application.md)): two
+Five tests on the fee schedule of [FEES.md](../../FEES.md) ([11](11-application.md)): two
 genesis validators (A with 200 of 300 bonded, B with 100, "so adoption needs both"), `tx`
 pricing from the schedule in force, `rawTx` taking fees exactly as given, and `bodyBytes`
 measuring an operation's encoded body.
@@ -1932,8 +1981,48 @@ with `/invalid signature/`, not with a different price.
 A transfer stating 99 fails `checkTx` with
 `/operation 0 states a fee of 99, the schedule requires 100/`; 100 passes. Stating 1,000 or 250
 is allowed and that is what moves: the faucet's balance drops by the stated amounts and the
-pool rises by them. A transaction that fails (a transfer to the sender itself) pays nothing. On
+pool rises by them. A transaction that fails in a block (a transfer to the sender itself,
+stating 1,000) pays what it states as well: the faucet is down by a further 1,000. On
 a chain with `scale: 0`, a transfer moves only its amount and `withFees` writes a fee of `0n`.
+
+**`it('charges a transaction that fails in a block its fees, once, and only one its signers agreed to and can pay')`**.
+`state()` reads the faucet's balance, operator A's and the community pool, and `total` adds
+the three. A transfer of 20,000 tokens, more than the faucet has, is refused by `checkTx` with
+`/insufficient CORE$/`: a check charges nothing and its error ends there. In a block its
+result is `{ ok: false, error }` with the error matching both `/insufficient CORE/` and
+`/; its fees were charged$/`, the faucet has 100 less and the pool 100 more. The same bytes in
+the next block give exactly `duplicate transaction`, `checkTx` says the same, and the three
+figures have not moved: the charged transaction was recorded like one that succeeded. The
+faucet's newest history entry (`accountHistory(FAUCET_ID, 0n, 1, true)`) has kind
+`HistoryKind.failedFee`, decodes to `{ amount: 100n }` and carries the hash of the
+transaction's bytes; the faucet's history is one entry longer than before the two blocks
+that carried the transaction, that entry and no other; operator A's newest entry is not of
+that kind.
+
+Then two payers: a transfer by the faucet and one by operator A of more than it has, signed
+by both. The result ends with the suffix, each of the two has paid 100, the pool has 200
+more, the faucet's transfer did not happen, and operator A's newest history entry is a
+`failedFee`.
+
+Then one payer for two operations: two transfers by the faucet, the first of which succeeds
+before the second fails. The faucet has paid 200 and the pool has 200 more; the faucet's
+history is one entry longer, a `failedFee` of 200, the sum of what both operations stated;
+and operator A, which the first transfer named as the receiver, has no new entry and the
+balance it had: nothing of the first operation stayed, in the state or in either history.
+
+Then five transactions that are not charged, each put in a block twice, with the error
+expected both times, which also shows that nothing recorded them: a transfer stating a fee
+of 20,000 tokens, which the faucet cannot cover (`/insufficient CORE$/`); one stating 99
+(`/the schedule requires 100$/`); one whose expiration is half a second after the last block's
+time (`/^transaction expired$/`); one signed by `alice`, a key the faucet's authority does
+not hold (`/no required authority contains$/`); and one of two operations with two payers,
+signed by both, where the faucet could pay its fee and operator A states one it cannot
+cover (`/insufficient CORE$/`): all or nothing, and neither pays. `state()` is what it was before the five, and
+`total` is what it was at the start of the case: nothing was made or lost by any of it.
+
+Last, a chain with `scale: 0`: a failing transfer in a block is `{ ok: false, error }` with
+`/insufficient CORE$/` twice running. There was nothing to charge, so nothing was kept of it,
+its id included.
 
 **`it('changes the schedule by validator proposal, and a transaction priced under the old schedule fails rather than paying more')`**.
 A transfer is signed at the current price of 100. `op-a` proposes `scale: 20_000` with a transfer
@@ -1941,7 +2030,8 @@ fee of 250; the schedule is unchanged until `op-b` signals, after which `feeSche
 the proposal, the staking parameters are untouched and the proposal is gone. The transfer signed
 earlier now fails with `/states a fee of 100, the schedule requires 500/`, both in `checkTx` and
 in a block (`[false, true]` next to a freshly priced one), and the faucet is charged only for
-the one that passed: a signer is never charged more than it signed for. A proposal with
+the one that passed: a signer is never charged more than it signed for, and a transaction
+that states less than the schedule asks is not charged for failing either. A proposal with
 `scale: 2_000_000` is refused up front with `/fee scale must be 0 to 1000000/`.
 
 **`it('takes a partial schedule in genesis over the defaults and refuses a bad one')`**.
@@ -2330,13 +2420,13 @@ fails the test at the prevote of round 3: the guard refuses to sign it.
 
 ### test/faults.test.ts
 
-Fourteen tests on the evidence that is not two votes of the height a node is in, on the votes one peer may have verified, and on a validator whose signing is held
+Fifteen tests on the evidence that is not two votes of the height a node is in, on the votes one peer may have verified, and on a validator whose signing is held
 ([03](03-types.md), [04](04-consensus.md)). The helpers sign votes, proposal heads and whole
 proposals with one of four fixed keys. `equal` is a set of the four with power 1 each, and
 `pre(i, round, hash, polRound)` a prevote of the validator at index `i` of it for height 7.
 `machine()` is the single `Consensus` of the last amnesia case: height 1, the validator under
 test with power 1 beside three of power 10 played by the test, timeouts of ten minutes, and an
-`EvidencePool` the test reads. It takes the verifier to use, keeps in `sent` every proposal and every proposal head consensus
+`EvidencePool` the test reads. It takes the verifier to use and, for one case, a `KeptHeights` to write the heights it keeps to; it keeps in `sent` every proposal and every proposal head consensus
 asks the node to send on (the head with the peer left out), and its `sync(round, hash)` stands
 for block sync: from then on the state it serves is at height 1, with a commit of that round as
 the last one, and `consensus.restart()` is called.
@@ -2488,6 +2578,58 @@ citation with three prevotes and takes the smaller record: `size` 1, `bytes` its
 `markCommitted` with both remembers both, the large one too, and nothing waits; the small one
 is not taken a second time. Another record is added and pruned, and `bytes` is 0 again.
 `MAX_PENDING_BYTES` is 32 MiB.
+
+**`it('is written to the store as it is kept, and a node that starts again holds it against what comes then')`**.
+In three parts ([chapter 4](04-consensus.md), `kept.ts` and `restoreKept`). The first is the
+store by itself, a `KvKeptHeights` on a `MemoryKv`. Height 3 is saved with one head, two
+votes and one second vote of a double signer; height 2 with one vote. Then
+single entries: a place of height 3 with a vote and the vote put aside beside it
+(`putPlace`), a head for its round 1, and a place of height 9, which was never saved. A second `KvKeptHeights` on the same
+`MemoryKv` loads two records and no more, lowest first. Height 2 is as it was saved. Height 3
+has `maxRound` 1, both heads, its three votes in key order (round, then type, then index)
+and both second votes; the vote of height 9 is not read back, since a
+height without the round it ended in "was not written whole". A place written again holds
+what it is given: one given another vote and null has that vote and nothing aside any more,
+and one given its two votes the other way round has them so. Height 3 saved again with
+nothing in it and `prune(3n)` leave exactly that one empty record: `save` replaces a height,
+and `prune` lets go of those below its bound.
+
+The second part is a vote set read back, with no machine: a `HeightVoteSet` for height 7
+over four validators of equal power, and three prevotes of validator 3 for round 2. A names
+round 0 and B names round 1; neither round has a majority, so both wait, A holds the place
+and B is put aside (`place(A)` is `{ held: A, other: B }`). Three prevotes then give round 1
++2/3 for B's block, and the place stays as it is: it was taken. A second set given the same
+votes afresh, in the order a store gives them (the three first, then A, then B), ends with B
+in the place, since B now finds its majority and counts where A still waits. A third set
+given them through `restore([...quorum, A], [B])` holds A with B aside, as the first does:
+this is why the votes put aside do not go through `add` again. Then C, a prevote for the
+place that names no round and so counts at once, is added to the first set and takes the
+place from A, B staying aside. The place is written as the set then holds it
+(`putPlace(held, other)` over a height saved with A in it), and a set restored from what the
+store loads holds C with B aside and as many votes as the live one.
+
+Then the same through consensus: a machine synced past a height that ended in round 2 is
+given three late prevotes for one place by `handleVote`, one that waits on a round it names,
+one that counts at once and takes the place, and a third that changes nothing, and is
+stopped. The store holds the counting one as held and the waiting one as put aside, and a
+set restored from it holds the place the same.
+
+The third part is machines. `machine(verifier, kept)` over a fresh store is started, given a
+proposal D for round 0 of height 1 and a prevote for D from one of the others; `sync(0, D)`
+ends the height, which `keepHeight` writes. A prevote for D from a third validator arrives
+after that and is written as a single entry (`addPastVote`). The machine is stopped with an
+empty evidence pool: so far nobody has signed twice. Then two machines are run in turn, each
+with a state already at height 1, one on the same store and one with none. The one on the
+store has, right after `start()`, one entry in `messagesForPeer().pastHeads`, the head for
+D; it is then given a head signed by the same proposer for another block E in round 0, and
+prevotes for E from the two validators whose prevotes for D the first machine held. Its pool
+ends with one `duplicateProposal` and two `duplicateVote` records, each made of one signature
+the first machine wrote and one that came now. The machine with no store has no past heads,
+and its pool is empty after the same three messages. A third machine on the store, with an
+empty pool of its own, is given the head for E once more and makes the `duplicateProposal`
+again from the stored head and this one: that the proposer was reported is not written,
+since the proof itself is not, and a node that remembered the one without the other would
+turn the second head away.
 
 **`it('is still held against a late vote, a late proposal and a prevote that named one of its rounds, and every application punishes what they show')`**. Four validators on the toy application, run to height 5.
 `late` is a height from 2 to 4 that every node decided in round 0. Two prevotes of validator 3
@@ -3332,7 +3474,7 @@ encoding of `ValidatorSet.create([])` decodes to a set of size 0, and so does an
 followed by a proposer index of −1. An empty list followed by 0, 5 or −2 throws
 `/proposer index out of range/`.
 
-`the mempool`, four cases. `gatedApp()` is an application whose `checkTx` waits on a gate,
+`the mempool`, five cases. `gatedApp()` is an application whose `checkTx` waits on a gate,
 then asks `admit` as the core application does after its last wait, refuses the byte `0xee`
 after admitting it, and notes what it applied.
 
@@ -3342,6 +3484,32 @@ the second `'full'`, and the application applied the first alone. `accepting` is
 `update` commits the first it is true, and the second, submitted again, is `'added'`: the
 refusal was not remembered.
 
+**`it('lets a check that holds a place finish before a pass begins the pending state again, and puts out one that lands above lowered limits')`**.
+`pendingApp()` is an application with a pending state of its own: `checkTx` yields once, asks
+`admit`, appends the transaction's first byte to `pending`, runs a hook the test set
+(`after`, once), and returns; `resetPending` empties `pending`. The hook runs when a check has
+applied its transaction and not returned, so the check still holds its place in the pool.
+In the first block a pool holds transaction 1, and the hook of transaction 2's check asks
+for `update([])`. The pass waits until the check has given its place back, by which time 2
+is pooled, and only then begins the pending state again: the pool lists 1 and 2 and
+`pending` is `[1, 2]`, each applied once. Had the pass run inside the check, it would have
+emptied `pending`, re-checked 1 alone, and left 2 pooled and not applied. In the second
+block the pool is empty and the hook of the first check calls `setLimit(0)`. Nothing is
+pooled at that moment, so the pool is not above its limits and no pass starts; the check
+holds its place, so the transaction is `added`. `addTx` then finds the pool above the
+limits and starts the pass itself (`shed`): after an `update([])` the test awaits behind
+it, the pool is empty, `evicted` fired once with 1, `pending` is empty, and the hash is not
+`seen`, so the transaction can come again. In the third block a pool of forty places is
+given twenty transactions at once, and the hook of the first check lowers the limit to ten
+in a microtask, once every check has applied its transaction and none is pooled. They are
+then pooled one after another, those above the limit calling `shed`;
+after an `update([])` the pool holds ten, the pending state holds ten, and the application's
+pending state was begun again at most three times: one pass waiting to begin served them between them, where each would otherwise have
+started its own and re-checked the whole pool. In the fourth the hook pauses the pool after
+the check applied its transaction: that transaction is `added`, since its writes are in the
+pending state and only the pool can account for them, and the next one is `paused`: one
+pooled, one in the pending state.
+
 **`it('counts the bytes of a transaction once: while it is checked, when it is pooled, and when the same one is checked twice at once')`**.
 Three pools. The first has 30 bytes and is given two transactions of 20 at once through the
 gated application: one is `added`, the other `full`, and only the first was applied, its bytes
@@ -3350,8 +3518,11 @@ then `added`, 30 bytes pooled), and committing the first leaves 10 and room for 
 The second pool has `cacheSize: 0` and is given the same transaction twice at once: `added`
 and `seen`, one transaction and 20 bytes, and none after it is committed. The third is over an
 application that notes its calls and has a `resetPending`: an `update` that puts nothing out
-only checks the three pooled, and one after `setLimit(2)` puts one out and calls
-`resetPending` before it checks the two that stay.
+calls `resetPending` and then checks the three pooled, since every pass over a pool that
+holds something begins the pending state again. Then `setLimit(2)` and, at once,
+`update([])`: the calls are `reset, check 1, check 2` twice, the pass the lowered limit
+started and then the one the test asked for, one after the other and never interleaved; the
+second returns 0, the first having put the third transaction out, and two are pooled.
 
 **`it('gives back the place of a transaction that was admitted and then refused')`**. In a pool
 of one place the `0xee` transaction is `'invalid'`, `accepting` is true, and another

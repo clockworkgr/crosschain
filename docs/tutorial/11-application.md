@@ -14,7 +14,8 @@ export interface Application {
   checkTx(tx: Uint8Array, opts?: CheckTxOptions): Promise<CheckTxResult>;
   /**
    * Undo what checkTx applied since the last block, for an application that keeps a pending state. The mempool
-   * calls it after a commit when it has put transactions out, and then checks again what it still holds.
+   * calls it in every pass over what it holds, after a commit and when its limits are lowered, and then checks
+   * again what it still holds.
    */
   resetPending?(): void;
   finalizeBlock(req: FinalizeBlockRequest): Promise<FinalizeBlockResult>;
@@ -27,7 +28,7 @@ export interface Application {
 }
 ```
 
-`resetPending` is the one optional method. An application that applies checked transactions to a pending state undoes there what `checkTx` applied since the last block; the mempool calls it after a commit at which it put transactions out, and then checks again what it still holds ([chapter 5](05-mempool-executor.md)). `CoreApp.resetPending` undoes the pending session and opens a new one, and does nothing while a block is being applied; the key-value test application keeps no pending state and has no such method.
+`resetPending` is the one optional method. An application that applies checked transactions to a pending state undoes there what `checkTx` applied since the last block; the mempool calls it in every pass over a pool that holds something, after a commit and when its limits are lowered, and then checks again what it still holds ([chapter 5](05-mempool-executor.md)). `CoreApp.resetPending` undoes the pending session and opens a new one, and does nothing while a block is being applied; the key-value test application keeps no pending state and has no such method.
 
 The file's header gives the call order: `initChain` once on a fresh data directory; `checkTx` for every transaction entering the mempool and again for everything still pending after each commit; `finalizeBlock` once per committed block with all its transactions; `commit` immediately after, to persist; `info` on startup so consensus can replay blocks the application missed. `CheckTxOptions` has one field, `admit`, a function the mempool passes so that the application can ask, after its last wait and just before the transaction would go into the pending state, whether the pool still takes it (it may have paused or filled meanwhile); it returns the reason for a refusal, or null. A `finalizeBlock` request carries what the staking rules need to know about the block besides its transactions:
 
@@ -743,10 +744,7 @@ The signal cap looks redundant at first: only active validators may signal, each
 export function applyTransaction(ctx: EvalContext, tx: Transaction, txId: Uint8Array): void {
   const { db } = ctx;
   const global = getGlobal(db);
-  if (tx.operations.length === 0) throw new TxError('transaction has no operations');
-  if (tx.expiration <= ctx.time) throw new TxError('transaction expired');
-  if (tx.expiration > ctx.time + global.maxTxExpirationMs) throw new TxError('expiration too far in the future');
-  if (db.lookup(RecentTxType, 'byExpiration', key((k) => k.u64(tx.expiration).fixed(txId)))) throw new TxError('duplicate transaction');
+  checkEnvelope(ctx, tx, txId, global);
   let fees = 0n;
   tx.operations.forEach((op, i) => {
     const required = calculateFee(op, global.fees);
@@ -764,7 +762,54 @@ export function applyTransaction(ctx: EvalContext, tx: Transaction, txId: Uint8A
 }
 ```
 
-Expiration, replay, then per operation: fee check, fee debit, a note to the history recorder of which operation is about to run (so a virtual entry the operation raises, such as an `unjail`, points at it), the operation, the history entry. The fees go to the pool after the last operation and the id is remembered. Everything happens inside the caller's session, so a throw anywhere leaves nothing behind; a failed transaction in a block pays no fee (`DESIGN.md` section 7 notes this is rare, since proposers only include transactions that passed the mempool, and will be revisited if there is ever a fee market).
+Expiration, replay, then per operation: fee check, fee debit, a note to the history recorder of which operation is about to run (so a virtual entry the operation raises, such as an `unjail`, points at it), the operation, the history entry. The fees go to the pool after the last operation and the id is remembered. Everything happens inside the caller's session, so a throw anywhere leaves nothing behind. The first four checks are a function of their own, because a second caller needs them:
+
+```ts
+/** What holds for a transaction before any of its operations is looked at: it has some, it is in time, and it is new. */
+function checkEnvelope(ctx: EvalContext, tx: Transaction, txId: Uint8Array, global: GlobalProperties): void {
+  if (tx.operations.length === 0) throw new TxError('transaction has no operations');
+  if (tx.expiration <= ctx.time) throw new TxError('transaction expired');
+  if (tx.expiration > ctx.time + global.maxTxExpirationMs) throw new TxError('expiration too far in the future');
+  if (ctx.db.lookup(RecentTxType, 'byExpiration', key((k) => k.u64(tx.expiration).fixed(txId)))) throw new TxError('duplicate transaction');
+}
+```
+
+**`chargeFailed(ctx, tx, txId)`** is that second caller: what a transaction that failed in a block still pays. Its comment gives the reason: "It took a place in the block and the work of every node, and its signers agreed to the fees; were it free, a block could be filled with transactions made to fail at no cost to anyone."
+
+```ts
+export function chargeFailed(ctx: EvalContext, tx: Transaction, txId: Uint8Array): bigint {
+  const { db } = ctx;
+  const global = getGlobal(db);
+  checkEnvelope(ctx, tx, txId, global);
+  const paid = new Map<ObjectId, bigint>();
+  let fees = 0n;
+  tx.operations.forEach((op, i) => {
+    const required = calculateFee(op, global.fees);
+    if (op.fee < required) throw new TxError(`operation ${i} states a fee of ${op.fee}, the schedule requires ${required}`);
+    if (op.fee === 0n) return;
+    const payer = feePayerOf(op);
+    adjustBalance(db, payer, global.coreAsset, -op.fee);
+    paid.set(payer, (paid.get(payer) ?? 0n) + op.fee);
+    fees += op.fee;
+  });
+  if (fees === 0n) throw new TxError('no fee to charge');
+  adjustPool(db, fees);
+  db.create(RecentTxType, (id) => ({ id, txId, expiration: tx.expiration }));
+  for (const [payer, amount] of paid) ctx.history?.virtual(payer, HistoryKind.failedFee, virtualData.failedFee(amount));
+  return fees;
+}
+```
+
+It is `applyTransaction` with the operations left out. The caller (`CoreApp.chargeFailure`, below) runs it "in a session of its own, after the one the transaction failed in was undone, and only for a transaction whose signatures and authorities hold: the fees are taken on the payers' word". So the state it works on is the one before the transaction, and what it does is all that stays of it:
+
+- `checkEnvelope` again. A transaction that failed for being expired, too far ahead or a duplicate fails here for the same reason and is not charged. The duplicate matters most: a charged transaction is itself recorded (below), so the same bytes in a later block, or twice in one, are a `duplicate transaction` and pay once.
+- For each operation the stated fee must cover the schedule, as in `applyTransaction`, and is taken from the operation's payer with `adjustBalance`, which throws `insufficient CORE` if the balance does not hold it. A throw anywhere undoes the caller's session, so the fees are taken all or none: a transaction with two payers of which one cannot pay charges neither. An operation that states a fee of zero (a free schedule) is passed over.
+- If the fees come to nothing, `no fee to charge` is thrown, so that on a chain without fees nothing at all is kept of a failed transaction, the id included.
+- Otherwise the total goes to the community pool (`adjustPool`), the id is recorded in `recentTx` "like one that succeeded, so no later block can carry it", and each payer gets one history entry of kind `failedFee` with the sum of what its operations stated (`history.ts`, below). The function returns the total.
+
+The messages thrown here never reach a result: the caller reports the error the transaction failed with in the first place, and the outcome of `chargeFailed` only decides whether the suffix `; its fees were charged` is added to it.
+
+What it charges is the stated fee of every operation, whether the transaction failed at its first operation or its last, and whatever the operations would have cost to run.
 
 The replay check and the pruning below share the one index `recentTx` has, `byExpiration`, keyed by the expiration and then the transaction id. The check looks up the pair. That is exact, because the id is the hash of the transaction's body and the body holds the expiration: the same id always comes with the same expiration, so a transaction applied before is found under the pair and nowhere else. The type used to have two indices, one by id for this check and one by expiration for the pruning. Keyed by the id alone, an entry lands anywhere in the index, and once the index is large every transaction of a block writes a page of its own; keyed by the expiration first, the entries land where those of the transactions signed around the same time do ([docs/benchmarks.md](../benchmarks.md) section 4.13, the same cost the block store's transaction index had, [chapter 10](10-store.md)). The index is not authenticated, and neither of the two it replaces was, so the state hash is what it was.
 
@@ -774,7 +819,7 @@ The replay check and the pruning below share the one index `recentTx` has, `byEx
 
 Account history entries, the recorder that collects them during a block, and the log they are stored in.
 
-**`HistoryKind`** names the entry kinds: `operation` 0, `reward` 1, `slash` 2, `jail` 3, `unjail` 4, `tombstone` 5, `unbondingMatured` 6, `redelegationMatured` 7, `forcedUnbond` 8. **`VIRTUAL`** (`0xffffffff`) is the transaction position of an entry with no transaction.
+**`HistoryKind`** names the entry kinds: `operation` 0, `reward` 1, `slash` 2, `jail` 3, `unjail` 4, `tombstone` 5, `unbondingMatured` 6, `redelegationMatured` 7, `forcedUnbond` 8, `failedFee` 9 (the fees an account paid for a transaction that failed in a block). **`VIRTUAL`** (`0xffffffff`) is the transaction position of an entry with no transaction.
 
 **`HistoryEntry`**:
 
@@ -791,7 +836,7 @@ export interface HistoryEntry {
 }
 ```
 
-**`encodeHistoryEntry`** / **`decodeHistoryEntry`** and the byte helpers **`historyEntryToBytes`** / **`historyEntryFromBytes`** give it a store encoding. **`virtualData`** holds the encoders of the virtual operations' payloads: `reward(validator, amount, commission)`, `slash(validator, amount, doubleSign)`, `validator(validator)` (used for jail, unjail and tombstone), `matured(validator, tokens)` (used for `unbondingMatured` and `forcedUnbond`), `redelegationMatured(source, destination, tokens)`. **`decodeVirtualData(kind, data)`** reverses them into a record for the RPC, and **`HISTORY_KIND_NAMES`** maps the numbers back to names.
+**`encodeHistoryEntry`** / **`decodeHistoryEntry`** and the byte helpers **`historyEntryToBytes`** / **`historyEntryFromBytes`** give it a store encoding. **`virtualData`** holds the encoders of the virtual operations' payloads: `reward(validator, amount, commission)`, `slash(validator, amount, doubleSign)`, `validator(validator)` (used for jail, unjail and tombstone), `matured(validator, tokens)` (used for `unbondingMatured` and `forcedUnbond`), `failedFee(amount)` (one u64), `redelegationMatured(source, destination, tokens)`. **`decodeVirtualData(kind, data)`** reverses them into a record for the RPC, and **`HISTORY_KIND_NAMES`** maps the numbers back to names.
 
 **`HistoryRecorder`** is the per-block collector:
 
@@ -808,7 +853,12 @@ export interface HistoryEntry {
     this.opIndex = index;
   }
 
-  /** Keep the transaction's entries if it succeeded. */
+  /** The transaction failed: what its operations recorded goes, and what is recorded from here on is of the failure. */
+  failTx(): void {
+    this.pending = [];
+  }
+
+  /** Keep the transaction's entries if it succeeded, or failed and was charged for it. */
   endTx(ok: boolean): void {
     if (ok) this.entries.push(...this.pending);
     this.pending = [];
@@ -833,7 +883,7 @@ export interface HistoryEntry {
   }
 ```
 
-`reset(height)` starts a block; `beginTx(hash, position)` and `endTx(ok)` bracket a transaction so that a failed transaction's entries, including a virtual `unjail` it produced before failing, are dropped (review finding 28). `beginOp(index)` is called by `applyTransaction` before each operation, so a virtual entry raised inside a transaction carries the transaction's position and the index of the operation that caused it; an `unjail` in the third operation is recorded against operation 2, not operation 0 (review finding 42). Outside a transaction, during `beginBlock`, there is no transaction hash, `opIndex` is 0 and virtual entries go straight to `entries`.
+`reset(height)` starts a block; `beginTx(hash, position)` and `endTx(ok)` bracket a transaction so that a failed transaction's entries, including a virtual `unjail` it produced before failing, are dropped (review finding 28). `failTx()` empties what the transaction recorded so far and leaves the transaction open: the application calls it when a transaction has failed and is about to be charged, so that the `failedFee` entries `chargeFailed` raises (through `virtual`, inside the transaction, so with its hash and position; `opIndex` is that of the last operation that began) are all the transaction leaves, and `endTx` is then given true for a transaction that "failed and was charged for it". `beginOp(index)` is called by `applyTransaction` before each operation, so a virtual entry raised inside a transaction carries the transaction's position and the index of the operation that caused it; an `unjail` in the third operation is recorded against operation 2, not operation 0 (review finding 42). Outside a transaction, during `beginBlock`, there is no transaction hash, `opIndex` is 0 and virtual entries go straight to `entries`.
 
 The application writes `entries` at commit; they are derived data outside the state root, and a node that state-synced has history only from its snapshot height.
 
@@ -1734,7 +1784,7 @@ The concurrency story in full. Node is single-threaded, so two `checkTx` calls a
 4. `recorder.reset(req.height)` and `beginBlock(...)` with the recorder: proposals, mint, rewards, downtime, evidence, then the queues (begin block).
 5. Decode every transaction.
 6. `prewarmSignatures(decoded)`: one batch to the worker pool for every signature that the cache does not already vouch for (batch signature pre-verification).
-7. For each transaction in order: a decode error is its result; otherwise `verifySignatures` resolves the signers' keys against the state as it stands after the transactions before it, `recorder.beginTx`, `applyChecked(..., signed, ..., keep: true, final: true)` with the signers that pass returned, `recorder.endTx(r.ok)`, and the result is pushed (per-transaction key resolution and evaluation).
+7. For each transaction in order: a decode error is its result; otherwise `verifySignatures` resolves the signers' keys against the state as it stands after the transactions before it, `recorder.beginTx`, `applyChecked(..., signed, ..., keep: true, final: true)` with the signers that pass returned, `recorder.endTx(r.ok || r.charged === true)` (the entries of a transaction that succeeded, or the `failedFee` entries of one that failed and was charged), and the result is pushed as `{ ok: true }` or `{ ok: false, error }`, without the `charged` mark, which is the application's own (per-transaction key resolution and evaluation). A decode error or a signature that does not verify is the result before `applyChecked` is reached, so neither is ever charged.
 8. `endBlock(this.db, this.log)`: tally proposals, compute the set, the validator updates (end block).
 9. Write `height` and `time` into `dynamic`, set the local flag `committed`, then `blockSession.commit()`: the block's changes become the live state and no session is open.
 10. `this.db.root(Number(req.height))`: the app hash for this height (root). The root requires every session closed, which the commit in step 9 guaranteed.
@@ -1789,8 +1839,8 @@ Applying the block again would apply it on top of itself, so the application sto
         }
         this.recorder.beginTx(txHash(req.txs[i]!), i);
         const r = this.applyChecked(d.tx, d.txId, signed, req.time, req.height, true, true);
-        this.recorder.endTx(r.ok);
-        txResults.push(r);
+        this.recorder.endTx(r.ok || r.charged === true);
+        txResults.push(r.ok ? { ok: true } : { ok: false, error: r.error });
       }
       const validatorUpdates = endBlock(this.db, this.log);
 ```
@@ -1998,15 +2048,37 @@ A transaction with no signatures is `transaction has no signatures`. A signature
       applyTransaction({ db: this.db, time, height, final, log: this.log, history: final ? this.recorder : undefined }, tx, txId);
     } catch (e) {
       session.undo();
-      if (e instanceof TxError || e instanceof DbError) return { ok: false, error: e.message };
-      throw e;
+      if (!(e instanceof TxError || e instanceof DbError)) throw e;
+      // In a block a transaction that fails here, signed and authorised as it is, still pays its fees (chargeFailed).
+      return final ? this.chargeFailure(tx, txId, time, height, e.message) : { ok: false, error: e.message };
     }
     if (keep) session.commit();
     else session.undo();
     return { ok: true };
 ```
 
-A `TxError` or `DbError` becomes a result; anything else is a bug and propagates. With `keep` false (a check while no pending session exists) even a successful evaluation is undone.
+A `TxError` or `DbError` becomes a result; anything else is a bug and propagates. With `keep` false (a check while no pending session exists) even a successful evaluation is undone. What the two errors become depends on `final`. In a check (`checkTx`, `final` false) the result is `{ ok: false, error }` and nothing else happens. In a block the transaction is handed to `chargeFailure`, after its session was undone:
+
+```ts
+  private chargeFailure(tx: Transaction, txId: Uint8Array, time: bigint, height: bigint, error: string): TxResult & { charged?: boolean } {
+    this.recorder.failTx();
+    const session = this.db.startSession();
+    try {
+      chargeFailed({ db: this.db, time, height, final: true, log: this.log, history: this.recorder }, tx, txId);
+    } catch (e) {
+      session.undo();
+      this.recorder.failTx();
+      if (e instanceof TxError || e instanceof DbError) return { ok: false, error };
+      throw e;
+    }
+    session.commit();
+    return { ok: false, error: `${error}${FEES_CHARGED}`, charged: true };
+  }
+```
+
+By this point the signatures have verified and the authorities are satisfied (the checks above returned otherwise, with nothing charged), so the payers have agreed to the fees the operations state. `failTx` drops what the failed operations recorded; a new session is opened and `chargeFailed` (`evaluate.ts`, above) runs in it with the recorder, as in a block. If it throws a `TxError` or a `DbError`, the transaction is not one to charge: the session is undone, the recorder emptied again, and the result is the original error as it was, with nothing kept of the transaction. If it returns, the session is committed into the block's, and the result is the original error with `FEES_CHARGED` appended, the exported constant `'; its fees were charged'`, and `charged: true`.
+
+The return type is `TxResult & { charged?: boolean }`: `charged` tells `finalizeBlock` to keep the recorder's entries and goes no further. `TxResult` itself is unchanged, `{ ok, error? }`, so that a transaction was charged is told by the end of its error text. The text is part of the result the engine hashes into the next header's `lastResultsHash`, so every node must produce the same one, and a client that holds a result proof holds proof of the charge.
 
 For completeness, every error `app.ts` produces on its own, before the evaluator's `TxError`s listed under `evaluate.ts`, in the order the checks run (but for the last row, which `checkTx` tests first of all):
 
@@ -2024,7 +2096,16 @@ For completeness, every error `app.ts` produces on its own, before the evaluator
 | `missing active authority of X` | `applyChecked` | the signers reach neither X's active nor its owner threshold |
 | `the application failed while taking the root of block N (cause) and holds changes it cannot undo: restart the node, the store has the state of the block before` | `checkTx`, and thrown by `finalizeBlock` | a block failed after its session was committed; every check and block is refused until the node is restarted |
 
-A failed `checkTx` leaves nothing behind in the pending session, and a failed transaction in a block leaves nothing in the state, no history entries and no fee, but it does occupy its position in the block and gets a result that the engine hashes into the next header's `lastResultsHash`, so its failure is provable.
+A failed `checkTx` leaves nothing behind in the pending session and charges nothing; its error has no suffix. A failed transaction in a block occupies its position in the block and gets a result that the engine hashes into the next header's `lastResultsHash`, so its failure is provable. What else it leaves depends on why it failed:
+
+| the transaction in a block | what stays of it |
+|---|---|
+| does not decode, a signature does not verify, an authority is not satisfied | nothing |
+| has no operations, is expired, expires too far ahead, or is a duplicate | nothing |
+| has an operation stating less than the schedule requires | nothing |
+| fails in execution, and a payer cannot cover the fees its operations state | nothing |
+| fails in execution, its fees coming to zero | nothing |
+| fails in execution, the fees stated and covered | every operation's fee moved from its payer to the community pool; the id in `recentTx` until it expires; one `failedFee` history entry for each payer; the error ending in `; its fees were charged` |
 
 ## How it is tested
 
@@ -2035,7 +2116,8 @@ A failed `checkTx` leaves nothing behind in the pending session, and a failed tr
 - `rejects malformed, unsigned, foreign-key and forged signatures`: the exact error for garbage bytes, no signatures, a key outside the authority, a duplicate signature, a flipped signature bit, a missing account, a bad name, a taken name and an unsatisfiable authority.
 - `honours multisig thresholds, account authorities, and owner versus active`: a two-of-three active authority refuses one key and accepts two, the owner key satisfies an active requirement, a member account's key satisfies a child account's active authority, changing the owner needs the owner key, and the old owner is locked out afterwards.
 - `enforces expiration and refuses replays until the id is forgotten`: an expired or too-distant expiration is refused, the same transaction twice in a block succeeds once with `duplicate transaction` for the second, the id is refused in `checkTx`, and the `recentTx` object disappears at the block whose time passes its expiration, after which the transaction is simply `expired`.
-- `checks pending transactions in sequence and starts over after each block`: two spends of the same balance are admitted and refused in order, the committed balance ignores the pending session, an empty block resets the pending session, and a block containing both applies one.
+- `checks pending transactions in sequence and starts over after each block`: two spends of the same balance are admitted and refused in order, the committed balance ignores the pending session, an empty block resets the pending session, and a block containing both applies one; the other fails with `insufficient CORE; its fees were charged`, and the balance is down by the transfer and two fees.
+- `keeps in the mempool a transaction checked between a block and the pass over the pool that follows it`: a `Mempool` over the application holds one transfer; an empty block is applied, a second transfer is added before the pool hears of the block, and `update([])` leaves both pooled, each once in the pending state ([chapter 5](05-mempool-executor.md)).
 - `creates and issues user assets up to the max supply`: an asset `ALICE` is `4.1`, only its issuer can issue, issuing past the max supply fails while the issues around it succeed, and `byAsset` lists the holders.
 - `proves objects against the app hash`, `proves past heights inside the retention window`, `proves account names present and absent, now and at past heights`: object and key proofs verify against the right hash, fail against the wrong one, and a name is proven absent at height 0 and present later.
 - `restarts from the store with the same app hash and keeps producing the same hashes`: two applications on the same blocks agree; one reopened from the store reports the stored height and hash, has every past height provable with byte-identical proofs, continues to the same hash as the other, and the history window slides in both memory and store.
@@ -2064,7 +2146,8 @@ A fourth group, `core application: a damaged store is refused at restart`, makes
 `test/fees.test.ts` covers `FEES.md`:
 
 - `prices operations the BitShares way: premium names, data per kilobyte, symbol length, scale`: `isCheapName` cases, the data fee for one-key and sixteen-key authorities, the three symbol lengths, scale and its cap, and that the fee is part of the signed bytes.
-- `refuses an operation stating less than the schedule, and charges exactly what is stated`: 99 is refused with the exact message, 100 is admitted, 1,000 and 250 are charged in full into the pool, a failed transaction pays nothing, and a free chain (`scale: 0`) moves nothing.
+- `refuses an operation stating less than the schedule, and charges exactly what is stated`: 99 is refused with the exact message, 100 is admitted, 1,000 and 250 are charged in full into the pool, a transfer to the sender itself that states 1,000 fails in a block and pays its 1,000, and a free chain (`scale: 0`) moves nothing.
+- `charges a transaction that fails in a block its fees, once, and only one its signers agreed to and can pay`: a transfer of more than the faucet holds is refused by `checkTx` with `insufficient CORE` and no suffix; in a block its result is that error ending in `; its fees were charged`, the faucet is 100 poorer and the pool 100 richer. The same bytes in the next block are `duplicate transaction`, as they are to `checkTx`, and nothing more moves. The faucet's newest history entry is a `failedFee` of 100 under the transaction's hash, and the other account has none. The faucet's history grew by that one entry. A transaction of two operations with two payers, the second operation failing, charges each payer its 100 and undoes the first operation. One payer for two operations, the first succeeding before the second fails, gets one `failedFee` entry of 200 and no entry or effect of the first operation. Five transactions are then put in a block twice each and move nothing either time: a fee the payer cannot cover, a fee of 99, an expired one, one signed by an account that is not the payer, and one with two payers of which the second cannot cover its fee, so that neither pays. The sum of the balances and the pool is what it was at the start. On a chain with `scale: 0` a failing transfer fails twice with the plain error, so not even its id was kept.
 - `changes the schedule by validator proposal, and a transaction priced under the old schedule fails rather than paying more`: a proposal doubling the scale and raising the transfer fee is adopted on the second signal, the staking parameters are untouched, a transaction signed under the old price fails with `states a fee of 100, the schedule requires 500` rather than paying more, and a schedule with a bad scale is refused up front.
 - `takes a partial schedule in genesis over the defaults and refuses a bad one`: partial overrides merge over `DEFAULT_FEES`, a bad scale or a negative fee throws, a schedule without a base requires every field, and the genesis values reach the application.
 
@@ -2102,7 +2185,8 @@ A fourth group, `core application: a damaged store is refused at restart`, makes
 
 Known simplifications, from `DESIGN.md` section 10 and the code:
 
-- A transaction that fails inside a block pays no fee. Proposers only include transactions that passed their mempool, so this is rare, but a schedule change between admission and inclusion makes it happen (the fee test shows it).
+- A transaction that fails inside a block pays the fees it states, all of them or none. Where one payer cannot cover its share, nobody pays, and the transaction has taken its place in the block for nothing; so has one whose signatures or authorities do not hold. The fee does not depend on how far the transaction got. That it was charged is told by the end of the error text and by the payer's history, not by a field of the result, so a client has to match the suffix.
+- A transaction priced under an old schedule that reaches a block after the price went up fails and is not charged (the fee test shows it with a fee of 99): the payer agreed to less than the price, and the chain takes what was agreed to or nothing.
 - An authenticated index proves single entries. The staking types' non-unique indices are authenticated, so that a validator has a given delegation or unbonding entry, or has not, can be proven; that a list of them is complete cannot. Balances by asset, balances by owner and asset, recent transactions, signing records and validator keys are not authenticated: an entry for each balance or transaction would grow the sparse trees with the state for proofs the objects themselves already give.
 - A slash of redelegated stake follows it to the destination delegation and to what was undelegated from there since, and no further. Tokens whose unbonding from the destination has matured are in the delegator's balance and out of reach. Both entries wait the unbonding period in force when they were made, so the later one matures later, unless a proposal shortened the period in between; a lengthened period moves both.
 - Slashed tokens go to the community pool rather than being burned.

@@ -105,6 +105,19 @@ export class VoteSet {
     return this.votes[validatorIndex] ?? null;
   }
 
+  /** The vote put aside for a validator that signed two for this place, or null. */
+  other(validatorIndex: number): Vote | null {
+    return this.others.get(validatorIndex) ?? null;
+  }
+
+  /**
+   * Put a vote aside as it was held before: the second of two in a place, read back from the store. It does not go
+   * through add(), which would weigh it against the vote in the place again and might now choose the other way.
+   */
+  putAside(vote: Vote): void {
+    if (this.votes[vote.validatorIndex]) this.others.set(vote.validatorIndex, vote);
+  }
+
   power(): bigint {
     return this.totalVoted;
   }
@@ -241,6 +254,29 @@ export class HeightVoteSet {
   allVotes(): Vote[] {
     const out: Vote[] = [];
     for (const rv of this.rounds.values()) out.push(...rv.prevotes.all(), ...rv.precommits.all());
+    return out;
+  }
+
+  /** What is held in the place a vote belongs to: the vote that counts there and the one put aside, if any. */
+  place(vote: Vote): { held: Vote | null; other: Vote | null } {
+    const set = this.set(vote);
+    return { held: set.get(vote.validatorIndex), other: set.other(vote.validatorIndex) };
+  }
+
+  /**
+   * Take back what a set held, as read from the store: the votes in their places, added as votes are (which of
+   * them count for their block follows from the majorities among them, as it did), and then the votes put aside,
+   * each beside the vote it was beside.
+   */
+  restore(held: Vote[], others: Vote[]): void {
+    for (const v of held) this.add(v);
+    for (const v of others) this.set(v).putAside(v);
+  }
+
+  /** The second votes of validators that signed two for one place, all rounds and both types. */
+  allAlternates(): Vote[] {
+    const out: Vote[] = [];
+    for (const rv of this.rounds.values()) out.push(...rv.prevotes.alternates(), ...rv.precommits.alternates());
     return out;
   }
 

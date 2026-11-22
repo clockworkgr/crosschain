@@ -34,7 +34,7 @@ export interface AddTxResult {
   error?: string;
 }
 
-export class Mempool extends EventEmitter<{ tx: [hash: Uint8Array, tx: Uint8Array, source: string | null] }> {
+export class Mempool extends EventEmitter<{ tx: [hash: Uint8Array, tx: Uint8Array, source: string | null]; evicted: [count: number] }> {
   private readonly app: Application;
   private readonly opts: MempoolOptions;
   /** Insertion order is FIFO order. */
@@ -94,13 +94,43 @@ export class Mempool extends EventEmitter<{ tx: [hash: Uint8Array, tx: Uint8Arra
   /**
    * Admit up to this many transactions from now on (never more than maxTxs), and the same share of maxBytes. The
    * memory guard lowers it as the heap fills, since every pooled transaction holds its bytes and its writes in the
-   * pending state. Lowering it takes nothing out at once: what the pool holds above the new limits leaves at the
-   * next commit, the newest first (update), where the pending state is rebuilt without it.
+   * pending state. What the pool holds above the new limits is put out, the newest first, as soon as the pass that
+   * may be running is done (update), and the pending state rebuilt without it: a chain that has stopped committing
+   * is where the memory is needed most. `evicted` is emitted with how many went.
    */
   setLimit(limit: number): void {
     this.limit = Math.max(0, Math.min(this.opts.maxTxs, Math.floor(limit)));
     this.byteLimit = this.opts.maxTxs === 0 ? 0 : Math.floor((this.opts.maxBytes * this.limit) / this.opts.maxTxs);
+    this.shed();
   }
+
+  /** Start a pass if the pool holds more than it admits up to; `evicted` is emitted with how many it put out. */
+  private shed(): void {
+    if (!this.over || this.shedQueued) return;
+    // One pass waiting to begin is enough for all that lands above the limits until it does: it puts out whatever
+    // is over them then. Without this, a thousand checks that held a place when the limits fell would each start
+    // a pass of their own as they were pooled, and every pass checks the whole pool again.
+    this.shedQueued = true;
+    const pass = this.settling.then(() => this.settle([], () => void (this.shedQueued = false)));
+    this.settling = pass.catch(() => {});
+    // A failure here is the application's (a check that throws): the transactions stay pooled and the next commit's pass meets it.
+    pass.then(
+      (evicted) => void (evicted > 0 && this.emit('evicted', evicted)),
+      () => void (this.shedQueued = false),
+    );
+  }
+  private shedQueued = false;
+
+  /** Passes waiting for the checks that hold a place to be done with it. */
+  private readonly whenNoneReserved: (() => void)[] = [];
+
+  /** Whether the pool holds more than it admits up to just now. */
+  private get over(): boolean {
+    return this.txs.size > this.limit || this.pooledBytes > this.byteLimit;
+  }
+
+  /** The passes over the pool, one after another: each begins the application's pending state again, so two at once would apply a transaction twice. */
+  private settling: Promise<unknown> = Promise.resolve();
 
   /** Whether there is a place and the bytes for a transaction of this length, beside what is pooled and what holds a place. */
   private room(length: number): boolean {
@@ -220,6 +250,8 @@ export class Mempool extends EventEmitter<{ tx: [hash: Uint8Array, tx: Uint8Arra
       if (holdsPlace) {
         this.reserved--;
         this.reservedBytes -= tx.length;
+        // A pass that waited for this goes on once the lines after this call have run: with the transaction pooled, if it is to be.
+        if (this.reserved === 0) for (const go of this.whenNoneReserved.splice(0)) go();
       }
       holdsPlace = false;
     };
@@ -233,7 +265,9 @@ export class Mempool extends EventEmitter<{ tx: [hash: Uint8Array, tx: Uint8Arra
       }
       // Load shedding may have begun while it was checked: it is refused as one arriving now would be, neither
       // pooled nor gossiped, and forgotten, so it is checked again once the node admits again.
-      if (this.pausedReason !== null || refused === 'paused') {
+      // Not one that holds a place, though: the application applied it before the pause, and turned away now its
+      // writes would stay in the pending state with no transaction in the pool to account for them.
+      if (!holdsPlace && (this.pausedReason !== null || refused === 'paused')) {
         this.forget(key);
         return { status: 'paused', hash, error: this.pausedReason ?? 'paused while the transaction was checked' };
       }
@@ -250,6 +284,8 @@ export class Mempool extends EventEmitter<{ tx: [hash: Uint8Array, tx: Uint8Arra
       this.txs.set(key, tx);
       this.pooledBytes += tx.length;
       this.emit('tx', hash, tx, source);
+      // The limits may have been lowered while it held its place, with the pool not yet above them for a pass to start.
+      this.shed();
       return { status: 'added', hash };
     } finally {
       release();
@@ -277,18 +313,32 @@ export class Mempool extends EventEmitter<{ tx: [hash: Uint8Array, tx: Uint8Arra
   }
 
   /**
-   * Called after a block commits: drop what was included, put out what the limits no longer have room for, re-check
-   * what remains.
+   * Called after a block commits, and when the limits are lowered: drop what was included, put out what the limits
+   * no longer have room for, re-check what remains. One pass runs at a time.
    *
-   * The pool is above its limits only after they were lowered. This is the one moment a transaction can leave
-   * without a trace: the application undid its pending state for the block (and is asked to once more here, for
-   * what was checked since), and the re-check below rebuilds it from what is still pooled. The oldest stay, as they are the next a block takes; the ones put out are forgotten, so
-   * they are checked again when they come again. Returns how many were put out.
+   * The pool is above its limits only after they were lowered. The oldest stay, as they are the next a block takes;
+   * the ones put out are forgotten, so they are checked again when they come again. Returns how many were put out.
+   *
+   * The application begins its pending state again before the re-check, whether anything was put out or not. After
+   * a block it did so itself, but a transaction checked since then is in that state already, and checked there a
+   * second time it would be refused as one seen before and leave a pool it belongs in.
    */
-  async update(committed: Uint8Array[]): Promise<number> {
+  update(committed: Uint8Array[]): Promise<number> {
+    const pass = this.settling.then(() => this.settle(committed));
+    this.settling = pass.catch(() => {});
+    return pass;
+  }
+
+  private async settle(committed: Uint8Array[], begun?: () => void): Promise<number> {
+    // A check that holds a place has applied its transaction to the pending state and not pooled it yet. Begun
+    // again now, that state would lose it, and the pool would then hold a transaction the checks after it are not
+    // judged against. So the pass waits for those checks; from here to the first re-check nothing else runs, and
+    // what is pooled is exactly what was applied.
+    while (this.reserved > 0) await new Promise<void>((go) => this.whenNoneReserved.push(go));
+    begun?.();
     for (const tx of committed) this.drop(toHex(txHash(tx)));
     let evicted = 0;
-    if (this.txs.size > this.limit || this.pooledBytes > this.byteLimit) {
+    if (this.over) {
       let count = 0;
       let bytes = 0;
       let over = false;
@@ -303,11 +353,8 @@ export class Mempool extends EventEmitter<{ tx: [hash: Uint8Array, tx: Uint8Arra
         this.forget(key);
         evicted++;
       }
-      // A transaction checked after the block was finalized and before this ran was applied to the new pending
-      // state. If one of those was put out its writes are still there, so the application begins that state again,
-      // and the re-check below applies what is left.
-      if (evicted > 0) this.app.resetPending?.();
     }
+    if (this.txs.size > 0 || evicted > 0) this.app.resetPending?.();
     for (const [key, tx] of [...this.txs]) {
       const res = await this.app.checkTx(tx);
       if (!res.ok) this.drop(key);

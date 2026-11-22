@@ -27,6 +27,7 @@ import {
   AssetType,
   checkChainParameters,
   DYNAMIC_ID,
+  type GlobalProperties,
   MAX_SIGNALS,
   DynamicType,
   MAX_PRECISION,
@@ -327,6 +328,14 @@ export function accountsNamed(db: ObjectDatabase, op: Operation): ObjectId[] {
   }
 }
 
+/** What holds for a transaction before any of its operations is looked at: it has some, it is in time, and it is new. */
+function checkEnvelope(ctx: EvalContext, tx: Transaction, txId: Uint8Array, global: GlobalProperties): void {
+  if (tx.operations.length === 0) throw new TxError('transaction has no operations');
+  if (tx.expiration <= ctx.time) throw new TxError('transaction expired');
+  if (tx.expiration > ctx.time + global.maxTxExpirationMs) throw new TxError('expiration too far in the future');
+  if (ctx.db.lookup(RecentTxType, 'byExpiration', key((k) => k.u64(tx.expiration).fixed(txId)))) throw new TxError('duplicate transaction');
+}
+
 /**
  * Expiration, replay, then each operation: its fee (what it states, if that
  * covers the schedule), then the operation itself. Throws TxError. Run it
@@ -335,10 +344,7 @@ export function accountsNamed(db: ObjectDatabase, op: Operation): ObjectId[] {
 export function applyTransaction(ctx: EvalContext, tx: Transaction, txId: Uint8Array): void {
   const { db } = ctx;
   const global = getGlobal(db);
-  if (tx.operations.length === 0) throw new TxError('transaction has no operations');
-  if (tx.expiration <= ctx.time) throw new TxError('transaction expired');
-  if (tx.expiration > ctx.time + global.maxTxExpirationMs) throw new TxError('expiration too far in the future');
-  if (db.lookup(RecentTxType, 'byExpiration', key((k) => k.u64(tx.expiration).fixed(txId)))) throw new TxError('duplicate transaction');
+  checkEnvelope(ctx, tx, txId, global);
   let fees = 0n;
   tx.operations.forEach((op, i) => {
     const required = calculateFee(op, global.fees);
@@ -353,6 +359,40 @@ export function applyTransaction(ctx: EvalContext, tx: Transaction, txId: Uint8A
   });
   if (fees > 0n) adjustPool(db, fees);
   db.create(RecentTxType, (id) => ({ id, txId, expiration: tx.expiration }));
+}
+
+/**
+ * What a transaction that failed in a block still pays: the fees its operations state, and nothing else of it
+ * happens. It took a place in the block and the work of every node, and its signers agreed to the fees; were it
+ * free, a block could be filled with transactions made to fail at no cost to anyone. Run it in a session of its
+ * own, after the one the transaction failed in was undone, and only for a transaction whose signatures and
+ * authorities hold: the fees are taken on the payers' word.
+ *
+ * Throws TxError, and then nothing is paid, where the transaction is not one to charge: it is out of its time or
+ * was seen before (charged, it would be charged again by every block that carried it), an operation states less
+ * than the schedule asks, a payer cannot cover what it states, or the fees come to nothing. Charged, it is
+ * recorded among the recent transactions like one that succeeded, so no later block can carry it.
+ */
+export function chargeFailed(ctx: EvalContext, tx: Transaction, txId: Uint8Array): bigint {
+  const { db } = ctx;
+  const global = getGlobal(db);
+  checkEnvelope(ctx, tx, txId, global);
+  const paid = new Map<ObjectId, bigint>();
+  let fees = 0n;
+  tx.operations.forEach((op, i) => {
+    const required = calculateFee(op, global.fees);
+    if (op.fee < required) throw new TxError(`operation ${i} states a fee of ${op.fee}, the schedule requires ${required}`);
+    if (op.fee === 0n) return;
+    const payer = feePayerOf(op);
+    adjustBalance(db, payer, global.coreAsset, -op.fee);
+    paid.set(payer, (paid.get(payer) ?? 0n) + op.fee);
+    fees += op.fee;
+  });
+  if (fees === 0n) throw new TxError('no fee to charge');
+  adjustPool(db, fees);
+  db.create(RecentTxType, (id) => ({ id, txId, expiration: tx.expiration }));
+  for (const [payer, amount] of paid) ctx.history?.virtual(payer, HistoryKind.failedFee, virtualData.failedFee(amount));
+  return fees;
 }
 
 /** Forget transaction ids whose expiration has passed; an expired transaction cannot be replayed anyway. */

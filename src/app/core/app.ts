@@ -58,7 +58,7 @@ import type { Genesis } from '../../types/genesis.ts';
 import { silentLogger, type Logger } from '../../util/log.ts';
 import type { Application, CheckTxOptions, CheckTxResult, FinalizeBlockRequest, FinalizeBlockResult, InitChainResult, TxResult } from '../types.ts';
 import { authoritySatisfied, collectKeys, type AuthorityLookup } from './authority.ts';
-import { applyTransaction, getDynamic, getGlobal, pruneExpiredTxs, requiredAuthorities, TxError } from './evaluate.ts';
+import { applyTransaction, chargeFailed, getDynamic, getGlobal, pruneExpiredTxs, requiredAuthorities, TxError } from './evaluate.ts';
 import { beginBlock, endBlock } from './staking.ts';
 import { exportSnapshot, manifestToBytes } from './snapshot.ts';
 import { HistoryLog, HistoryRecorder, type HistoryEntry } from './history.ts';
@@ -470,8 +470,8 @@ export class CoreApp implements Application {
         }
         this.recorder.beginTx(txHash(req.txs[i]!), i);
         const r = this.applyChecked(d.tx, d.txId, signed, req.time, req.height, true, true);
-        this.recorder.endTx(r.ok);
-        txResults.push(r);
+        this.recorder.endTx(r.ok || r.charged === true);
+        txResults.push(r.ok ? { ok: true } : { ok: false, error: r.error });
       }
       const validatorUpdates = endBlock(this.db, this.log);
       this.db.modify(DynamicType, DYNAMIC_ID, (d) => ({ ...d, height: req.height, time: req.time }));
@@ -869,7 +869,7 @@ export class CoreApp implements Application {
    * Thresholds against current state, then the state changes, in a nested session. Synchronous on purpose.
    * `signed` is what verifySignatures returned for this transaction.
    */
-  private applyChecked(tx: Transaction, txId: Uint8Array, signed: ReadonlySet<string>, time: bigint, height: bigint, keep: boolean, final: boolean): TxResult {
+  private applyChecked(tx: Transaction, txId: Uint8Array, signed: ReadonlySet<string>, time: bigint, height: bigint, keep: boolean, final: boolean): TxResult & { charged?: boolean } {
     if (signed.size !== tx.signatures.length) return { ok: false, error: 'unverified signature' };
     const required = requiredAuthorities(tx.operations);
     for (const id of required.owner) {
@@ -887,11 +887,34 @@ export class CoreApp implements Application {
       applyTransaction({ db: this.db, time, height, final, log: this.log, history: final ? this.recorder : undefined }, tx, txId);
     } catch (e) {
       session.undo();
-      if (e instanceof TxError || e instanceof DbError) return { ok: false, error: e.message };
-      throw e;
+      if (!(e instanceof TxError || e instanceof DbError)) throw e;
+      // In a block a transaction that fails here, signed and authorised as it is, still pays its fees (chargeFailed).
+      return final ? this.chargeFailure(tx, txId, time, height, e.message) : { ok: false, error: e.message };
     }
     if (keep) session.commit();
     else session.undo();
     return { ok: true };
   }
+
+  /**
+   * A transaction failed in a block for `error`: take its fees if it is one to charge, and say so in the result,
+   * which is part of what the next header commits to. Where it is not, nothing of it stays, as before.
+   */
+  private chargeFailure(tx: Transaction, txId: Uint8Array, time: bigint, height: bigint, error: string): TxResult & { charged?: boolean } {
+    this.recorder.failTx();
+    const session = this.db.startSession();
+    try {
+      chargeFailed({ db: this.db, time, height, final: true, log: this.log, history: this.recorder }, tx, txId);
+    } catch (e) {
+      session.undo();
+      this.recorder.failTx();
+      if (e instanceof TxError || e instanceof DbError) return { ok: false, error };
+      throw e;
+    }
+    session.commit();
+    return { ok: false, error: `${error}${FEES_CHARGED}`, charged: true };
+  }
 }
+
+/** What the result of a transaction that failed in a block ends with when its fees were taken all the same. */
+export const FEES_CHARGED = '; its fees were charged';

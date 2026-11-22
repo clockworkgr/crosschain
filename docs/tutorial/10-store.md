@@ -29,7 +29,7 @@ The on-disk implementation is LMDB (the Lightning Memory-Mapped Database from Sy
 
 A fifth consequence is operational: a second process could open the same environment read-only, which `LmdbEnv` supports with `{ readOnly: true }` and `test/store.test.ts` exercises. The header puts it in the past tense, "the CLI did once; it now reads through the RPC": RPC-SYNC-PROOFS.md section 1 lists the removal of read-only store access from the CLI, and today `src/cli.ts` opens no environment at all: `start` passes `dataDir` to `Node.create`, and the node claims the directory and then opens LMDB, read-write, in the line quoted below. The in-memory implementation exists so that tests and the in-process localnet run without a disk, and so that the two can be checked against each other: `test/store.test.ts` runs the same exercise on both.
 
-An environment is one directory and can hold several named stores. The node opens one environment and takes `chain` for the block store and `app` for the application, so a data directory is one LMDB directory:
+An environment is one directory and can hold several named stores. The node opens one environment and takes `chain` for the block store, `app` for the application and `kept` for the heights consensus keeps for evidence ([chapter 4](04-consensus.md)), so a data directory is one LMDB directory:
 
 ```ts
       this.env = env = cfg.env ?? (cfg.dataDir ? new LmdbEnv(join(cfg.dataDir, 'lmdb')) : new MemoryEnv());

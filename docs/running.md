@@ -17,7 +17,7 @@ the subject of the [tutorial](tutorial/00-overview.md); design decisions are in
 ```sh
 git clone <this repository> crosschain && cd crosschain
 npm install
-npm test                 # 337 tests, about two minutes
+npm test                 # 342 tests, about two minutes
 CHAIN_SCHEME=secp256k1 npm test   # the same suite on secp256k1 keys (one ML-DSA-only case is skipped)
 INDEX_TREES=0 npm test   # the same suite with every index B+ tree dropped from the start: lookups and scans through the store
 TREES=0 npm test         # and with every Merkle tree dropped: roots and proofs from the stored chunks and nodes; the two combine
@@ -226,7 +226,8 @@ account.
 Every signing command prices its operations from the chain's fee schedule (`parameters`), signs
 with the named account's key, submits in commit mode, and prints `included at height H` or the
 failure reason; a transaction that was included but failed, and a proof that does not verify,
-exit with status 1. Transactions expire 60 seconds after they are built, or half the chain's
+exit with status 1. A failure reason that ends with `; its fees were charged` means what it says:
+the transaction did nothing, and the fees its operations stated were taken (below). Transactions expire 60 seconds after they are built, or half the chain's
 `maxTxExpirationMs` when that is shorter.
 
 ## 5. Node configuration
@@ -414,6 +415,15 @@ it again`.
 A transaction is a list of operations with an expiration and one or more signatures. Each
 operation states the fee it pays; the CLI fills fees from the live schedule before signing, so a
 schedule change between signing and inclusion makes the transaction fail rather than pay more.
+A transaction that fails inside a block for another reason (the balance was spent by a
+transaction before it in the block, say) still pays the fees it states: its effects are undone,
+the fees go from each operation's payer to the community pool, its result's error ends with
+`; its fees were charged`, each payer's history gets a `failedFee` entry with the amount, and
+the transaction is recorded as one that was included, so sent again it is refused as
+`duplicate transaction`. Nothing is charged for a transaction a node refuses on admission, nor
+in a block for one whose signatures or authorities do not hold, that is expired, expires too
+far ahead or is a duplicate, that states a fee below the schedule, or whose payer cannot cover
+the fees it states (all are taken or none); [FEES.md](../FEES.md) section 3 has the rule.
 There are no account nonces: for replay protection a transaction is identified by the hash of its
 body (the operations and the expiration, without the signatures) and refused until its expiration
 passes, so unrelated transactions from one account never wait for each other. The hash by which
@@ -509,6 +519,7 @@ mempool has seen before and no longer holds looks the hash up among the blocks, 
 already in one, at the cost the `tx` row gives. One
 whose transaction was just admitted, or is still pending, waits for the block that carries it
 and looks nothing up, so a transaction that failed in an earlier block and is admitted again
+(one that was not charged its fees; a charged one is refused as `duplicate transaction`)
 is answered with the new attempt. While the mempool still remembers its hash it is not admitted
 again: the answer is `seen`, and the call returns the earlier failure.
 
@@ -642,7 +653,13 @@ among the top `maxValidators`; the engine applies set changes two heights later.
    sign state file remembers the last signature and the lock; asked for the same signature
    again, it gives the one it made. Keep that file with the key: a validator started on an
    empty one may sign something else for a height, round and step it has signed already, and
-   the two signatures are evidence. A node guards against the common form of that accident: a
+   the two signatures are evidence. What a node holds of other validators' signatures to find
+   such evidence in, the votes and proposal heads of the last 16 heights, is written to the
+   store named `kept` in its data directory as each height ends and read back at a start (`heights
+   kept for evidence read back`, with how many), so a node stopped and started again still
+   reports a validator whose second signature reaches it afterwards. A height not yet decided
+   when the node stops is not among them, a crash loses the height decided last where a clean
+   stop writes it, which proposers were already reported is not kept (a proof may be made a second time, and the pool refuses one that the last 16 blocks carried), and a node that joined from a snapshot has none from before the join. A node guards against the common form of that accident: a
    validator signs nothing from its start until it has heard from a peer and is behind none
    it has heard from (the log line `validator signing` marks the moment), so one that comes
    back without the file does not sign the heights those peers decided while it was away. It
@@ -712,7 +729,11 @@ node's answer, unproven.
   lowest block stay). A validator set stored by hash goes once the heights that carried its
   hash are pruned and neither a header still held nor the chain state (the sets of the last,
   the current and the next height) names it. Account history is never pruned and grows
-  with use. The application store holds, beside the objects,
+  with use. The heights kept for evidence (the store `kept`) are the votes and proposal heads
+  of the last 16 heights, written once as each height ends and deleted as it leaves the
+  window: with N validators about 2N votes for each round, each with its signature (about
+  2.4 KiB a vote under ML-DSA-44), so about 0.5 MiB a height for 100 ML-DSA-44 validators and
+  one round, some 8 MiB held and 0.5 MiB written with every block. The application store holds, beside the objects,
   every secondary index entry and the Merkle trees' chunks and nodes, written in the same
   transaction as the objects they belong to, which is what lets the node page them (below):
   at 192,000 secp256k1 accounts the genesis store is 213 MiB where the objects alone were
@@ -790,8 +811,9 @@ node's answer, unproven.
   staying paged until the heap has room to rebuild`, with `needs` and `room` in MiB, once
   per drop) and asks again at every sample. The mempool's limit follows the level rather than the pool being
   paused: the pool holds at most 10,000 transactions and 64 MiB of them, and admits up to
-  the level's share of both. What it holds above a lowered limit is put out at the next
-  commit, the newest first (`mempool: transactions put out, its limits are lowered`, with
+  the level's share of both. What it holds above a lowered limit is put out when the limit
+  is lowered, the newest first and whatever it pays, without waiting for a commit, so a
+  chain that has stopped committing sheds too (`mempool: transactions put out, its limits are lowered`, with
   how many), and may be sent again; transactions are
   admitted again as soon as the pool is below the limit; while the pool would
   refuse, the node fetches none that peers announce. A refusal at a lowered limit says so

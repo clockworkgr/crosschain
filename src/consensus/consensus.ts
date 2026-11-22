@@ -56,6 +56,7 @@ import { DoubleSignError, type PrivValidator } from './privval.ts';
 import { DEFAULT_MAX_BLOCK_BYTES } from '../types/genesis.ts';
 import { MAX_EVIDENCE_PER_BLOCK, bodyMatchesHeader, evidenceAgeOk, validateBlockStructure, verifyBlockSignatures, type BlockTimeLookup, type ValidationLimits } from './validate.ts';
 import { HeightVoteSet, type VoteSet } from './votes.ts';
+import type { KeptHeights } from './kept.ts';
 
 export interface ConsensusTimeouts {
   proposeMs: number;
@@ -168,6 +169,8 @@ export interface ConsensusDeps {
   privValidator: PrivValidator | null;
   verifier: Verifier;
   evidencePool: EvidencePool;
+  /** Where the heights that are over are written, to be held again after a restart (kept.ts); without it they are in memory only. */
+  kept?: KeptHeights;
   broadcastProposal(p: Proposal, exceptPeer: string | null): void;
   broadcastVote(v: Vote, exceptPeer: string | null): void;
   /** What a round's proposer signed, for a proposal this node does not send on itself. */
@@ -278,10 +281,72 @@ export class Consensus {
   start(): void {
     if (this.running) return;
     this.running = true;
+    if (this.past.size === 0) this.restoreKept();
     this.startHeight();
   }
 
+  /**
+   * What the store holds of the heights before the one about to start, back in memory as it was kept: a node that
+   * was restarted holds the first half of a proof whose second half comes now. A height whose validator set is not
+   * at hand any more is left out, and so is anything that does not read back: the heights are for finding evidence
+   * in, and a node without them runs as one that has just started.
+   */
+  private restoreKept(): void {
+    const kept = this.d.kept;
+    if (!kept) return;
+    try {
+      const next = this.d.getState().lastHeight + 1n;
+      kept.prune(next - BigInt(PAST_HEIGHTS_KEPT));
+      for (const r of kept.load()) {
+        if (r.height >= next) continue; // written by a node that was further on than this state: not this chain's past
+        const validators = this.d.validatorSetAtHeight(r.height);
+        if (!validators) continue;
+        const votes = new HeightVoteSet(r.height, validators);
+        const ofIt = (v: Vote) => v.height === r.height && v.round <= r.maxRound && validators.byIndex(v.validatorIndex) !== undefined;
+        votes.restore(r.votes.filter(ofIt), r.others.filter(ofIt));
+        for (const round of r.heads.keys()) if (round > r.maxRound) r.heads.delete(round);
+        // Nobody is taken as reported already: the proof may not have outlived the node that made it. One the chain
+        // has is refused by the pool when it is made again, which the node tells of the last blocks' evidence at start.
+        this.past.set(r.height, { validators, votes, maxRound: r.maxRound, proposals: r.heads, proposedTwice: new Set() });
+      }
+      if (this.past.size > 0) this.log('info', 'heights kept for evidence read back', { heights: this.past.size });
+    } catch (e) {
+      this.past.clear();
+      this.log('warn', 'the heights kept for evidence could not be read back; starting without them', { err: (e as Error).message });
+    }
+  }
+
+  /** Write to the store, if there is one; what is kept there is a help, and a write that fails must not stop a round. */
+  private toKept(what: (kept: KeptHeights) => void): void {
+    if (!this.d.kept) return;
+    try {
+      what(this.d.kept);
+    } catch (e) {
+      this.log('warn', 'a height kept for evidence could not be written', { err: (e as Error).message });
+    }
+  }
+
+  /** The round a height that is over ended in: this node's, or the one it was committed in if block sync applied a block decided later. */
+  private endRound(): number {
+    const commit = this.d.getLastCommit();
+    return Math.max(this.round, this.decided ? this.decidedRound : 0, commit && commit.height === this.height ? commit.round : 0);
+  }
+
+  /**
+   * The node is stopping with this height decided and applied and the next not begun, which is where it waits
+   * longest: the height is written as it would be kept, so that it is there when the node starts again. Called by
+   * stop(), by a decision whose block was still being applied when the node stopped, and by the node once nothing
+   * is being applied any more; written twice, the height is the same.
+   */
+  writeEnded(): void {
+    if (!this.hvs || this.d.getState().lastHeight < this.height) return;
+    const maxRound = this.endRound();
+    const within = (v: Vote) => v.round <= maxRound;
+    this.toKept((kept) => kept.save({ height: this.height, maxRound, heads: new Map([...this.heads].filter(([r]) => r <= maxRound)), votes: this.hvs.allVotes().filter(within), others: this.hvs.allAlternates().filter(within) }));
+  }
+
   stop(): void {
+    if (this.running) this.writeEnded();
     this.running = false;
     for (const t of this.timers.values()) clearTimeout(t);
     this.timers.clear();
@@ -368,14 +433,16 @@ export class Consensus {
 
   /** Put the height that is over among the kept ones, cut to the round it ended in, and let go of the oldest. */
   private keepHeight(next: bigint): void {
-    // The round this node was in, and the round the height was committed in: block sync may have applied a block
-    // decided in a later round than this node reached.
-    const commit = this.d.getLastCommit();
-    const maxRound = Math.max(this.round, this.decided ? this.decidedRound : 0, commit && commit.height === this.height ? commit.round : 0);
+    const maxRound = this.endRound();
     this.hvs.dropRoundsAbove(maxRound);
     for (const r of this.heads.keys()) if (r > maxRound) this.heads.delete(r);
     this.past.set(this.height, { validators: this.validators, votes: this.hvs, maxRound, proposals: this.heads, proposedTwice: this.proposedTwice });
     for (const h of this.past.keys()) if (h + BigInt(PAST_HEIGHTS_KEPT) < next) this.past.delete(h);
+    const [height, hvs, heads] = [this.height, this.hvs, this.heads];
+    this.toKept((kept) => {
+      kept.save({ height, maxRound, heads, votes: hvs.allVotes(), others: hvs.allAlternates() });
+      kept.prune(next - BigInt(PAST_HEIGHTS_KEPT));
+    });
   }
 
   private startRound(r: number): void {
@@ -615,6 +682,7 @@ export class Consensus {
     const first = heads.get(round);
     if (!first) {
       heads.set(round, second);
+      if (kept) this.toKept((k) => k.putHead(height, round, second));
       return true;
     }
     if (reported.has(round) || sameHead(first, second)) return false;
@@ -859,6 +927,9 @@ export class Consensus {
     const { added, conflict } = kept.votes.add(v);
     if (conflict) this.report(makeDuplicateVoteEvidence(conflict, v));
     if (!added && !conflict) return;
+    // The place as the set holds it now: which of two votes counts there and which is put aside is the set's to say.
+    const { held, other } = kept.votes.place(v);
+    if (held) this.toKept((k) => k.putPlace(held, other));
     // Also for the second of two votes in one place: it is as signed as the first.
     for (const ev of faultsShown(kept.votes, kept.validators, v)) this.report(ev);
     if (!added) return;
@@ -1182,7 +1253,11 @@ export class Consensus {
         return;
       }
     }
-    if (!this.running) return;
+    if (!this.running) {
+      // Stopped while the block was applied: stop() could not write a height that was not over yet.
+      this.writeEnded();
+      return;
+    }
     // Precommits that arrived while the block was being applied could not be stored then.
     this.d.updateCommit(h, this.hvs.precommits(r).toCommit(p.hash));
     this.decisionCount++;

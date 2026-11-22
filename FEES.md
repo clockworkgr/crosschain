@@ -71,8 +71,43 @@ times). Zero is allowed everywhere, so a chain can be free.
 `applyTransaction` handles each operation in order: compute the required fee from
 the schedule in `global`; refuse the transaction if `op.fee` is lower; take `op.fee`
 from the fee payer's core balance; run the operation. The total goes to the
-community pool after the last operation. A transaction that fails inside a block has
-no effect and pays nothing, as before.
+community pool after the last operation.
+
+A transaction that fails inside a block has no effect, and pays its fees all the same
+(`chargeFailed` in `src/app/core/evaluate.ts`). It took a place in the block and the
+work of every node, and its signers agreed to the fees; were it free, a block could be
+filled with transactions made to fail at no cost to anyone. Its changes are undone
+first. Then, in a session of its own:
+
+- the fee each operation states is taken from that operation's payer and the total is
+  added to the community pool;
+- the transaction id is recorded among the recent transactions, as for one that
+  succeeded, so no later block can carry it and charge it again (a repeat is refused as
+  `duplicate transaction` and pays nothing);
+- each payer gets one entry in its account history, of kind `failedFee`, with the
+  amount it paid, the transaction's hash and its position in the block; what the
+  failed operations had recorded is dropped;
+- the transaction's result is `{ ok: false, error }` with the error ending in
+  `; its fees were charged` (`FEES_CHARGED` in `src/app/core/app.ts`). The results are
+  what the next header's `lastResultsHash` commits to, so the charge is provable.
+
+Only a transaction whose signatures and authorities hold is charged, since the fees are
+taken on the payers' word. Nothing is charged, and nothing of the transaction stays,
+where:
+
+- a signature does not verify or an authority is not satisfied;
+- the transaction has expired, or expires further ahead than `maxTxExpirationMs`;
+- it is a duplicate of a transaction already recorded;
+- an operation states less than the schedule asks (the payer agreed to less than the
+  price, so the price is not taken);
+- a payer cannot cover what its operations state: all of the fees are taken or none;
+- the fees come to zero, as on a free chain.
+
+`checkTx`, the mempool's admission check, charges nothing: a transaction that fails
+there is refused, its error has no suffix, and it never reaches a block of an honest
+proposer. A failure in a block is therefore rare: a transaction valid when it was
+pooled and invalid by the time its block is applied (an earlier transaction of the
+block spent the balance, the schedule changed), or one a proposer included unchecked.
 
 The fee payer per operation is unchanged (DESIGN.md section 7): the sender, the
 registrar, the account being updated, the issuer, the operator, or the delegator.
@@ -93,7 +128,8 @@ tally in section 7 step 8, the lifetime in section 4); only the payload grew.
 The adopted schedule applies from the next block. Transactions already in a mempool
 that state the old fee fail the recheck that follows the adopting block's commit if the
 price went up, and leave the mempool; one that is in a block all the same fails when
-the block is applied. That is the "what you sign is what you pay" rule doing its job;
+the block is applied, and is not charged, since it states less than the schedule now
+asks (section 3). That is the "what you sign is what you pay" rule doing its job;
 wallets re-sign.
 
 CLI:
@@ -129,7 +165,8 @@ chain has no deployed network, so there is no migration.
 
 `test/fees.test.ts`: fee computation (cheap and premium names, data fee by authority
 size, symbol lengths, scale, cap); a transaction stating too little is refused and
-one stating more pays what it states; a proposal changing the schedule is adopted
+one stating more pays what it states; a transaction that fails in a block pays its
+fees once, and only where its signers agreed to them and can pay; a proposal changing the schedule is adopted
 and a transaction signed under the old price fails afterwards while the staking
 parameters are untouched; genesis overrides and bounds. The RPC test covers
 `parameters` and `proposals`.

@@ -34,8 +34,10 @@ Principle: as simple as possible, borrowing proven ideas from other chains.
   in which +2/3 of the power prevoted something else). The first three are proven by
   two signatures of the validator; the fourth by its prevote and the prevotes of
   others, on the assumption that less than a third of the power signs twice. Nodes keep
-  the votes and proposal signatures of the last 16 heights, so the second half of a
-  proof may arrive after its height is decided. For amnesia, a prevote for a block signs the round of the +2/3 prevotes
+  the votes and proposal signatures of the last 16 heights, in memory and written to
+  their store as each height ends (`src/consensus/kept.ts`), so the second half of a
+  proof may arrive after its height is decided, and after the node was stopped and
+  started again. For amnesia, a prevote for a block signs the round of the +2/3 prevotes
   it relies on (`polRound`), and a node counts such a prevote for its block only once it
   holds that round's +2/3 itself; so a validator leaves a lock either on a majority that
   exists or by naming a round before its lock, and its own two votes then convict it.
@@ -66,7 +68,8 @@ export interface Application {
   checkTx(tx: Uint8Array, opts?: CheckTxOptions): Promise<CheckTxResult>;
   /**
    * Undo what checkTx applied since the last block, for an application that keeps a pending state. The mempool
-   * calls it after a commit when it has put transactions out, and then checks again what it still holds.
+   * calls it in every pass over what it holds, after a commit and when its limits are lowered, and then checks
+   * again what it still holds.
    */
   resetPending?(): void;
   finalizeBlock(req: FinalizeBlockRequest): Promise<FinalizeBlockResult>;
@@ -86,7 +89,10 @@ executor extracts from a decided block: height, time, the transactions, the prop
 address, the addresses whose precommits are in `lastCommit`, and the misbehaviour the
 block's evidence proves. `resetPending` is optional: an application that keeps a pending
 state undoes in it what `checkTx` applied since the last block, and the mempool calls it
-after a commit at which it put transactions out, before it checks again what it holds.
+in every pass over a pool that holds something (after a commit, and when its limits are
+lowered), before it checks again what it holds: a transaction checked between a block and
+the pass that follows it is in the pending state already, and checked there a second time
+it would be refused as a duplicate.
 `checkTx` takes an optional `admit` function (`CheckTxOptions`),
 which the mempool passes: the application asks it after its last wait, just before the
 transaction would go into its pending state, and a transaction the pool no longer takes
@@ -460,10 +466,15 @@ transactions checked at once no more are let through and applied than the pool h
   the level instead (`Node.MEMPOOL_SHARE`, `Mempool.setLimit`): the pool admits up to its
   whole limit at `ok`, half at `warn`, a tenth at `pressure` and nothing at `critical`
   (10,000, 5,000, 1,000 and 0 transactions, and the same shares of the 64 MiB of
-  transaction bytes it holds at most). Lowering the limit takes nothing out at once: what
-  the pool holds above it leaves at the next commit, the newest first
-  (`Mempool.update`), where the application's pending state is begun again and rebuilt
-  from what is still pooled, so that a transaction put out leaves no writes behind. Admission begins again once
+  transaction bytes it holds at most). Lowering the limit puts out what the pool holds
+  above it at once, the newest first, with no commit to wait for (`Mempool.setLimit` starts a pass of
+  `Mempool.update`, which runs as soon as a pass already under way is done and no check
+  is between applying its transaction and pooling it; the passes run
+  one after another, a transaction pooled just after the limits were lowered starts
+  one too, and one pass waiting to begin serves all that lands above the limits until it does): the application's pending state is begun again and rebuilt
+  from what is still pooled, so that a transaction put out leaves no writes behind, and a
+  chain that has stopped committing sheds as well. The node logs
+  `mempool: transactions put out, its limits are lowered` with the count. Admission begins again once
   the pool is below the limit, a check already under way when the limit is reached being
   refused too. A transaction refused at a lowered limit is `full` with an error that says so, which
   `broadcastTx` answers with `-32004` (try again later) while the level is not `ok`; a
@@ -1138,9 +1149,20 @@ The first real application on the object database, BitShares style.
   fee it pays; the chain refuses it below the schedule and charges what was stated,
   so a signer never pays more than it signed for when validators change the
   schedule. Fees are paid in the core asset before the operation runs and go to the
-  community pool. A transaction that fails inside a block has no effect and pays
-  nothing; proposers only include transactions that passed the mempool, so this is
-  rare, and it will be revisited with the fee market if there ever is one.
+  community pool. A transaction that fails inside a block has no effect but pays its
+  fees all the same (`chargeFailed`): its changes are undone and then, in a session of
+  its own, the fee each operation states is taken from its payer and added to the
+  community pool, the transaction id is recorded among the recent ones so that no later
+  block can carry it and charge it again, each payer gets one account-history entry of
+  kind `failedFee`, and the result's error ends with `; its fees were charged`. It took
+  a place in the block and the work of every node, and its signers agreed to the fees;
+  were it free, a block could be filled with transactions made to fail. This holds only
+  for a transaction whose signatures and authorities hold, since the fees are taken on
+  the payers' word. Nothing is charged, and nothing of the transaction stays, where a
+  signature or an authority is missing, the transaction is expired, expires too far
+  ahead or was seen before, an operation states less than the schedule asks, a payer
+  cannot cover what its operations state (all of the fees or none), or the fees come to
+  nothing. `checkTx` charges nothing: a transaction that fails there is refused.
 - **Applying a block:** undo the pending session; open a block session; prune expired
   tx ids; run the staking begin-block steps (STAKING.md section 7); verify every
   uncached signature whose key the state before the block holds in one batch on the worker pool (a cache entry says only that a
@@ -1263,7 +1285,7 @@ whose set does not hash to the header's set hash is passed over without a charge
 
 ## 10. Implementation status (2026-11-20)
 
-Everything above is implemented in TypeScript under `src/`. 337 tests in 33 files
+Everything above is implemented in TypeScript under `src/`. 342 tests in 33 files
 pass, and the whole suite passes under either signature scheme
 (`CHAIN_SCHEME=secp256k1 npm test`; one ML-DSA-only case is skipped there) and with
 either tier of state paging dropped from the start (`INDEX_TREES=0`, `TREES=0`, or
@@ -1277,15 +1299,15 @@ suite is for:
 | `units` | codec, keys and the verifier pool, proposer selection and validator set updates, the private validator's guard, the mempool |
 | `schemes` | keys, signatures and the keystore under each scheme, cross-scheme refusals, a four-validator chain on secp256k1 |
 | `network` | the peer layer: handshake, status and addresses, refused and simultaneous connections, a silent peer, on the in-memory transport and over real sockets |
-| `consensus`, `engine`, `recovery` | a network deciding blocks with validators down, partitioned, added and removed; a late precommit folded into the stored commit, evidence age, the protocol version; a validator restarted from disk, and double-sign evidence built, carried in a block and handed to the application |
+| `consensus`, `engine`, `recovery` | a network deciding blocks with validators down, partitioned, added and removed; a late precommit folded into the stored commit, evidence age, the protocol version; a validator restarted from disk, which still holds what the proposers of the last heights signed, and double-sign evidence built, carried in a block and handed to the application |
 | `amnesia` | the round a prevote signs, the lock kept through a restart, a forgotten lock proven and punished, a prevote that names a majority counted only once that majority is held |
-| `faults` | two proposals for a round (given whole, as one proposal and the other's head, or as the heads kept of a height that is over), a prevote on a majority that never was, the vote budget of a peer, and either half of a proof arriving after its height |
+| `faults` | two proposals for a round (given whole, as one proposal and the other's head, or as the heads kept of a height that is over), a prevote on a majority that never was, the vote budget of a peer, either half of a proof arriving after its height, and a kept height written to the store and held again by a node that starts anew |
 | `signing` | a validator that signs nothing from its start until it is level with a peer, or has waited for one in vain, and is held again when blocks reach it by sync |
 | `priorities` | the two hashes of a validator set, a header's commitment to the priorities, a snapshot join past sources that serve shifted ones |
 | `db`, `arena`, `store` | the object database (indices, sessions, roots, proofs, history, dropped and rebuilt tiers against one that never drops), the arena of encoded objects, the key-value stores and the block store |
 | `app`, `chain` | the core application's accounts, authorities, assets and transfers, paging from the store, and one run on a live four-validator network with proofs checked on every node |
 | `staking`, `staking-net` | every staking rule one block at a time with a supply invariant, and an application-owned set on a network: delegation, jail, unjail, a light client following |
-| `fees`, `genesis`, `history` | the fee schedule and its change by proposal, genesis documents, the account history log |
+| `fees`, `genesis`, `history` | the fee schedule and its change by proposal, the fees a transaction that fails in a block pays, genesis documents, the account history log |
 | `txproof`, `light`, `rpc`, `sync` | transaction and result proofs, a light client bisecting over a changing set, the RPC with its limits and token, state sync, block sync and backfill |
 | `memory` | the memory guard's levels, the collection scheduler, and a full node shedding load and rebuilding while it follows the chain |
 | `review`, `review2`, `review3`, `review4`, `review5-net`, `review5-node`, `review5-app`, `review5-rpc` | one regression case for each finding of the reviews and for each rule added after them |
@@ -1301,8 +1323,8 @@ window in memory cut to two versions from then on and without reaching `pressure
 | `src/codec/` | deterministic binary writer and reader |
 | `src/crypto/` | sha256, tagged keys and signing under ML-DSA-44 or secp256k1, verification worker pool |
 | `src/types/` | validator set and proposer selection, votes, evidence, blocks, proposals, genesis, chain state |
-| `src/consensus/` | the Tendermint state machine, vote sets with the counting of prevotes that name a majority, evidence pool, private validator with double-sign guard and durable lock, block validation |
-| `src/mempool.ts` | FIFO pool bounded by count and by bytes, with checkTx admission, post-commit recheck and eviction of what lowered limits have no room for |
+| `src/consensus/` | the Tendermint state machine, vote sets with the counting of prevotes that name a majority, the heights kept for evidence and their store, evidence pool, private validator with double-sign guard and durable lock, block validation |
+| `src/mempool.ts` | FIFO pool bounded by count and by bytes, with checkTx admission, post-commit recheck and eviction, as the limits are lowered, of what they have no room for |
 | `src/p2p/` | transport interface, in-memory and TCP transports, wire messages, peer database, network with handshake and peer exchange |
 | `src/node/` | block executor with crash recovery, the memory guard with load shedding and the collection scheduler, and the node that wires everything |
 | `src/db/` | object ids, index keys, B+ tree, sparse Merkle tree with its nodes on disk, the arena of encoded objects (`arena.ts`), per-type indices with a bounded cache of decoded objects and droppable B+ trees, the index entries' disk form and the merged cursor over store and overlay (`indexstore.ts`), deep freezing of records (`freeze.ts`), dense Merkle tree with chunks and versions and a shared chunk cache for dropped trees, ICS23-shaped object and key proofs, the database with undo sessions, persisted history and the memory dials |
@@ -1320,9 +1342,23 @@ window in memory cut to two versions from then on and without reaching `pressure
 
 Known simplifications, all deliberate and all revisitable:
 
-- Evidence is found in what a node holds in memory: the votes and proposal signatures of
+- Evidence is found in what a node holds: the votes and proposal signatures of
   its height and of the 16 heights before. The second half of a proof that comes later
-  than that, or to a node that was restarted since, is dropped. A prevote that names a
+  than that is dropped. The 16 heights are written to the node's store (`kept`) as each
+  ends, with what reaches them afterwards, and read back at a start, so a clean restart
+  keeps them. Not everything survives one: a height not yet decided when the node stops
+  is not written (of that height a restarted validator holds only what it signed itself,
+  in its sign-state record), a crash loses the height that was decided and not yet
+  followed by the next (a clean stop writes it, also when the block was still being
+  applied), and a node that joined from a snapshot
+  has none from before it. Which proposers were already reported for two proposals is
+  not kept either, since the evidence pool is not: after a restart the proof is made
+  again, and refused by the pool if one of the last 16 blocks carried it, which the node
+  tells the pool at its start. Evidence committed longer ago than that and gossiped again
+  after a restart is unknown to the pool until it is pruned by age. What is read back is not verified again. The cost is one
+  write for each height of all its votes: with N validators about 2N votes a round, each
+  with its signature (about 2.4 KiB a vote under ML-DSA-44), so about 0.5 MiB a height
+  for 100 ML-DSA-44 validators and one round. A prevote that names a
   majority which never formed is punished only where +2/3 of the power prevoted something
   else in the round named, and on the assumption that less than a third signs twice;
   elsewhere it is only never counted. Of two proposals for a round, a node that holds one is
@@ -1392,7 +1428,13 @@ Known simplifications, all deliberate and all revisitable:
   restart; replaying the blocks missed while down then
   advances the window and drops the versions that fall out of it. A node that joined
   from a snapshot can prove nothing before the snapshot height.
-- A failed transaction inside a block pays no fee.
+- A transaction that fails inside a block pays the fees its operations state, all of
+  them or none: where one payer cannot cover its share nothing is charged, and such a
+  transaction still takes its place in a block for nothing (so does one whose
+  signatures or authorities do not hold when the block is applied). The fee is the same
+  whether the transaction failed at its first operation or its last. That the fees
+  were charged is said by the end of the result's error text (`; its fees were
+  charged`), not by a field of the result, and the payer's history shows the amount.
 - The size of a block is a rule of the chain, read from the genesis
   (`consensus.maxBlockBytes`, a whole number from 65,536 to 16,777,216, 4 MiB when
   absent) and from nowhere else: it is applied to proposals, to blocks being committed
@@ -1477,8 +1519,11 @@ Known simplifications, all deliberate and all revisitable:
 - The mempool is bounded by count and by bytes, 10,000 transactions and 64 MiB, each
   transaction up to 1 MiB, or four bytes under half the block size where that is less.
   Under pressure the node lowers both (a half at `warn`, a tenth at `pressure`); what the
-  pool holds above them leaves at the next commit, so on a chain that commits nothing it
-  stays. What is put out is the newest, whatever it pays.
+  pool holds above them is put out then, whether the chain commits or not, once a pass
+  already under way is done. What is put out is the newest, whatever it pays. Admissions
+  are not held back while a pass re-checks the pool: a transaction checked during a pass
+  is judged against a pending state that may not yet hold every pooled transaction, and
+  an older pooled transaction that conflicts with it can then fail its re-check and leave.
 - ArrayBuffers (ML-DSA keys, stored bytes, the arena's slabs) live outside the V8 heap and
   outside the memory guard's fraction; a machine that runs out of physical memory for them
   meets the operating system's killer, not V8's limit. The guard reports `arrayBuffers` and
