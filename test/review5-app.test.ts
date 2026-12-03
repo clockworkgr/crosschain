@@ -144,15 +144,19 @@ describe('a store write that fails', () => {
     const kv = new FlakyKv();
     const app = makeApp({ kv });
     const control = makeApp();
-    for (const a of [app, control]) await block(a, [transfer(a, OP_ID(0), 5n)]);
-    for (const a of [app, control]) await a.finalizeBlock(request(a, [transfer(a, OP_ID(0), 6n), transfer(a, OP_ID(1), 7n)]));
+    // The two are given the same bytes: signed apart, a scheme that signs with fresh randomness would give each another hash to record.
+    const first = [transfer(app, OP_ID(0), 5n)];
+    for (const a of [app, control]) await block(a, first);
+    const second = [transfer(app, OP_ID(0), 6n), transfer(app, OP_ID(1), 7n)];
+    for (const a of [app, control]) await a.finalizeBlock(request(a, second));
     kv.failAt = 1;
     // Not a rejected promise: a caller with a store transaction open around the call has it aborted.
     expect(() => app.commit()).toThrow('disk full');
     expect(new CoreApp({ genesis: makeGenesis(), verifier: new InlineVerifier(), kv: kv.inner }).lastHeight).toBe(1n);
     await app.commit();
     await control.commit();
-    for (const a of [app, control]) await block(a, [transfer(a, OP_ID(1), 8n)]);
+    const third = [transfer(app, OP_ID(1), 8n)];
+    for (const a of [app, control]) await block(a, third);
     for (const id of [FAUCET_ID, OP_ID(0), OP_ID(1)]) {
       expect(app.accountHistory(id)).toEqual(control.accountHistory(id));
       expect(app.accountHistory(id, 0n, 2, true)).toEqual(control.accountHistory(id, 0n, 2, true));

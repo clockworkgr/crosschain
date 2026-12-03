@@ -266,7 +266,7 @@ The rest of the class:
 - `hasQuorumFor(blockHash | null)`: +2/3 for one specific value, nil included, among the votes that count for it. Rules 28, 36, 44 and 49.
 - `quorumValue()`: the one value with +2/3 (null for nil) or `undefined` if none. Used by `handleFetchedBlock` and the fetch branch of rule 49.
 - `all()`, `voterIndices()`: enumeration for gossip and for `roundPower`.
-- `toCommit(blockHash)`: builds a `Commit` whose `signatures[i]` is validator `i`'s signature if it precommitted `blockHash`, else null. This is the structure the next block carries as `lastCommit`, and `src/types/block.ts` notes it is linear in the validator count because signatures are not aggregated under either scheme.
+- `toCommit(blockHash)`: builds a `Commit` whose `signatures[i]` is validator `i`'s signature if it precommitted `blockHash`, else null. This is the structure the next block carries as `lastCommit`, and `src/types/block.ts` notes it is linear in the validator count because signatures are not aggregated under any of the schemes.
 
 **`HeightVoteSet`** is a map from round number to a pair of `VoteSet`s, created lazily by the private `round(r)`:
 

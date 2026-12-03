@@ -10,7 +10,7 @@
  * signature also satisfies an active requirement.
  *
  * Signatures are identified by the key's address (sha256 of the public key)
- * because ML-DSA signatures do not allow key recovery (and both schemes are
+ * because ML-DSA signatures do not allow key recovery (and all schemes are
  * treated alike), and because an ML-DSA key is 1313 bytes and lives in the
  * account object rather than in every transaction.
  */

@@ -20,6 +20,7 @@ node --expose-gc bench/recent-ids.ts [resident]     # what a moving window of re
 BENCH_KEEP=1 npm run bench:genesis           # keep the generated files and stores for inspection
 BENCH_LOG=debug npm run bench -- network     # log the late-joining node of the network suite
 CHAIN_SCHEME=secp256k1 npm run bench         # every suite on secp256k1 keys; ML-DSA-44 without it
+CHAIN_SCHEME=falcon-512 npm run bench        # or on Falcon-512 keys
 ```
 
 Both scripts run Node with `--expose-gc` so memory can be measured after a collection. Nothing
@@ -99,7 +100,9 @@ and cached, because signing is the slow part of setting up.
   batch and earlier runs read between 2 and 9 ms. secp256k1 signing has no such loop and stays
   at 0.23 ms. Verification is stable under both, about 0.9 ms and 0.7 ms.
 - **One scheme per run.** Every suite runs under the chain's default scheme, ML-DSA-44, unless
-  `CHAIN_SCHEME=secp256k1` is set; the crypto suite alone measures both schemes in one run.
+  `CHAIN_SCHEME` names another (`secp256k1` or `falcon-512`); the crypto suite alone measures every scheme in one run.
+  Falcon-512 was added after these runs: its figures in this document are those of the crypto
+  suite alone, in a run of 2026-12-03 (section 4.1).
   Sections 4.1 to 4.8 are from the ML-DSA-44 runs, section 4.9 from the secp256k1 runs, and the
   paging suite of section 4.13 ran under secp256k1.
 - **p99 holds outliers.** Iterations that allocate see a 10 ms 99th percentile on a 1 ms
@@ -145,8 +148,10 @@ and cached, because signing is the slow part of setting up.
 
 ### 4.1 crypto
 
-What the whole system rests on: key generation, signing and verification under each of the two
-schemes, sha256, and the worker pool that spreads verification over threads.
+What the whole system rests on: key generation, signing and verification under each of the
+schemes, sha256, and the worker pool that spreads verification over threads. The table is of the
+two schemes there were when it was measured; the third, Falcon-512, is in the later run at the
+end of this section.
 
 | benchmark | ML-DSA-44 ops/s | mean | secp256k1 ops/s | mean |
 |---|---:|---:|---:|---:|
@@ -172,6 +177,37 @@ signatures are about a fortieth the size (its secret key a seventy-eighth), whic
 transfer from 2.5 KB to 154 bytes and a validator's share of a commit from 2.4 KB to 66 bytes.
 Hashing 2.5 KB is two to three orders of magnitude cheaper than signing or verifying, 180 to
 2,200 times across the four operations measured, and never appears in a profile.
+
+A later run, of 2026-12-03, with a third scheme. Falcon-512 (`falcon-512`, tag 3: Falcon as
+submitted to NIST round 3, in its padded form) was added to `src/crypto/keys.ts` after the
+table above was measured, and `bench/crypto.bench.ts` now measures the three in turn. Since a
+Falcon key made once is remembered by its seed, the benchmark gives `keyPairFromSeed` a seed it
+has not seen on every call, under every scheme. Measured with `npm run bench -- crypto` on the
+same machine (Apple M4 Pro, 11 verification threads), node v24.13, pure JavaScript, a 256-byte
+message; means:
+
+| benchmark | ML-DSA-44 | secp256k1 | Falcon-512 |
+|---|---:|---:|---:|
+| keyPairFromSeed | 0.85 ms | 0.20 ms | 63 ms |
+| sign (256 B message) | 8.0 ms | 0.22 ms | 1.47 ms |
+| verify, inline | 0.83 ms | 0.73 ms | 0.49 ms |
+| WorkerVerifier.verify, 256 signatures on 11 threads | 30.9 ms per 256 | 28.2 ms per 256 | 14.9 ms per 256 |
+
+Sizes, tag included: Falcon-512 public key 898 bytes, signature 667 (the padded form: always
+that length), secret key 1,282.
+
+The ML-DSA-44 and secp256k1 columns are that day's readings and do not replace the table above;
+they agree with it but for ML-DSA-44 signing, 8.0 ms where the table has 2.85, which is the
+rejection loop of section 3 again (earlier runs read between 2 and 9 ms), and ML-DSA-44 key
+generation, 0.85 ms against 0.68, now over a fresh seed each time. Falcon-512 verifies fastest of
+the three, 0.49 ms inline, about 2,000 a second on one core, and 256 signatures in 14.9 ms on
+the pool, about 17,000 a second and half the time of either other scheme. It signs in 1.47 ms,
+between the other two. Its key generation is of another order: 63 ms, about seventy times
+ML-DSA-44's and three hundred times secp256k1's, being a search for short polynomials that
+starts over until it finds a pair; `keyPairFromSeed` therefore keeps the last 256 Falcon key
+pairs it made. Its signature is a little over a quarter of an ML-DSA-44 one and its public key
+about two thirds, which takes a transfer from 2,510 bytes to 756 and a validator's share of a
+commit from 2.4 KB to 668 bytes. No other suite has been recorded here under Falcon-512.
 
 ### 4.2 codec
 
@@ -492,7 +528,7 @@ same accounts against 590 MiB after building, and 381 against 383 MiB after a re
 the keys never lived in the heap (they are array buffers, 1,054 MiB against 79) and what the
 heap holds is the object database itself, the account, balance and authority objects, the index
 entries, the tree chunks and the name tree. That is 3.2 to 3.3 KB per account after building
-and 2.1 KB after a restart, under either scheme, and it is the floor the sizing of section 7
+and 2.1 KB after a restart, under either scheme measured (ML-DSA-44 and secp256k1), and it is the floor the sizing of section 7
 starts from; section 4.10 records how it divided when the arena was introduced.
 
 Three rows moved in both columns since the first build measured, when the index entries and the
@@ -1762,7 +1798,7 @@ block's finalize even gets faster without the B+ tree updates, 39.6 ms against 4
   decoded and in the arena, and once after a restart. Add changed objects times retained
   versions, and a second copy of the state at the end of a state-sync join (2.6 GB with the
   original and the synced state both loaded in the local pipeline of section 4.8). The rest is
-  the object database's own objects, indices and trees, the same under both schemes. Measured
+  the object database's own objects, indices and trees, the same under ML-DSA-44 and secp256k1. Measured
   per account with its balance and two keys, with everything resident: 5.2 KB under ML-DSA-44
   and 2.6 KB under secp256k1 after a restart, 8.9 KB and 3.8 KB after building.
 - **Paging bounds memory by the working set, not the state.** Under the memory guard the state
@@ -1899,7 +1935,7 @@ For a chain with `S` bytes of application state (roughly the genesis size), `B` 
 - disk: under ML-DSA-44 1.0 × S for the state and 1.5 × S with a snapshot; under secp256k1 3.8
   × S and 4.4 × S, the index entries, chunks and nodes being most of it; plus 2.5 KiB × T × B
   for blocks under ML-DSA-44 (154 bytes × T × B under secp256k1); a commit of N validators is
-  48 + N bytes plus 2,421 or 65 per signature, and every stored block holds two of them, the
+  48 + N bytes plus 2,421 or 65 per signature (667 under Falcon-512), and every stored block holds two of them, the
   previous block's commit inside the block and its own commit beside it;
 - CPU: one core verifies 1,100 ML-DSA-44 or 1,400 secp256k1 signatures a second; a validator
   should have enough threads to admit the network's full rate with margin, since a block it did

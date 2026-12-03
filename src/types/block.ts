@@ -39,7 +39,7 @@ export interface Header {
 /**
  * The precommit signatures that finalised a block. `signatures[i]` belongs
  * to validator i of that height's set, or is null if that validator's
- * precommit was not seen. Signatures are not aggregated under either scheme,
+ * precommit was not seen. Signatures are not aggregated under any of the schemes,
  * so this is linear in the validator count.
  */
 export interface Commit {

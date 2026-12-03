@@ -13,7 +13,7 @@ import { signedTxBytes, withFees } from '../src/app/core/client.ts';
 import { appGenesisBytes, authorityJson } from '../src/app/core/genesis.ts';
 import { encodeTransaction, txBodyBytes } from '../src/app/core/tx.ts';
 import { toHex, sha256 } from '../src/crypto/hash.ts';
-import { DEFAULT_SCHEME, isPublicKey, keyPairFromSeed, Scheme, schemeName, signContext, type KeyPair } from '../src/crypto/keys.ts';
+import { DEFAULT_SCHEME, isPublicKey, keyPairFromSeed, Scheme, schemeName, sign, signContext, type KeyPair } from '../src/crypto/keys.ts';
 import { InlineVerifier, type VerifyJob } from '../src/crypto/verifier.ts';
 import { Mempool } from '../src/mempool.ts';
 import { Node } from '../src/node/node.ts';
@@ -45,10 +45,11 @@ function twoAccountGenesis(chainId: string, a: KeyPair, c: KeyPair, scheme = DEF
   };
 }
 
-/** Another valid signature by the same key over the same body: a fresh nonce, which either scheme allows. */
+/** Another valid signature by the same key over the same body: a fresh nonce, which every scheme allows. */
 function variantSignature(chainId: string, body: Uint8Array, k: KeyPair): Uint8Array {
   const context = signContext(chainId, 'tx');
   const entropy = crypto.getRandomValues(new Uint8Array(32));
+  if (k.scheme === Scheme.falcon512) return sign(body, k.secretKey, context); // every signature of this scheme is another
   if (k.scheme === Scheme.mlDsa44) return new Uint8Array([Scheme.mlDsa44, ...ml_dsa44.sign(body, k.secretKey.subarray(1), { context, extraEntropy: entropy })]);
   const digest = sha256(new Uint8Array([context.length]), context, body);
   return new Uint8Array([Scheme.secp256k1, ...secp256k1.sign(digest, k.secretKey.subarray(1), { prehash: false, lowS: true, extraEntropy: entropy })]);

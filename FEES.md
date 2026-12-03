@@ -48,11 +48,12 @@ price at once. The result is capped at the maximum share supply.
   every other name is premium. "alice" is premium, "alice1" and "mrkt" are cheap.
 - **Data fee** = `bytes * pricePerKbyte / 1024`, rounded down, over the encoded
   operation body (everything after the fee field). Authorities hold tagged public
-  keys of the chain's scheme, 1313 bytes under ML-DSA-44 or 34 under secp256k1, so
-  a registration with one key per authority is about 2.7 KB or about 120 bytes, and
-  a sixteen-key authority about 21 KB or about 620 bytes; this is the one place size
+  keys of the chain's scheme, 1313 bytes under ML-DSA-44, 898 under Falcon-512 or 34
+  under secp256k1, so
+  a registration with one key per authority is about 2.7 KB, about 1.8 KB or about 120 bytes, and
+  a sixteen-key authority about 21 KB, about 14 KB or about 620 bytes; this is the one place size
   matters, and under secp256k1 it hardly does.
-- Signatures (2421 bytes each under ML-DSA-44, 65 under secp256k1, tag included) are
+- Signatures (2421 bytes each under ML-DSA-44, 667 under Falcon-512, 65 under secp256k1, tag included) are
   not charged. A per-signature price would need a transaction-level payer, and
   operations are the unit of payment here, as in BitShares. Left for a later revision
   if block space becomes the constraint.

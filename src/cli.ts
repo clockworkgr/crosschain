@@ -1,7 +1,7 @@
 /**
  * Command line for running nodes and talking to them over JSON-RPC.
  *
- *   node src/cli.ts init [dir=testnet] [validators=4] [basePort=26656] [--scheme ml-dsa-44|secp256k1] [--max-block-bytes <n>]
+ *   node src/cli.ts init [dir=testnet] [validators=4] [basePort=26656] [--scheme ml-dsa-44|secp256k1|falcon-512] [--max-block-bytes <n>]
  *       Writes genesis.json with a funded faucet and one validator per node,
  *       a keystore with the faucet and operator keys, and a directory per
  *       node with its consensus key and config. Prints the keystore passphrase.
@@ -436,7 +436,7 @@ async function keys(): Promise<void> {
   const sub = need(0, 'keys subcommand');
   if ((sub === 'list' || sub === 'export' || sub === 'remove') && !existsSync(path)) throw new Error(`no keystore at ${path}`);
   const ks = await openKeystore(path);
-  // Keys are made for a chain's scheme: --scheme names it (ML-DSA-44 when absent); the chain refuses a key of the other.
+  // Keys are made for a chain's scheme: --scheme names it (ML-DSA-44 when absent); the chain refuses a key of another.
   const scheme = schemeTag(flags.get('scheme') ?? 'ml-dsa-44');
   switch (sub) {
     case 'list':

@@ -18,7 +18,7 @@ import { DEFAULT_LIMITS } from '../src/consensus/consensus.ts';
 import { EvidencePool } from '../src/consensus/evidence.ts';
 import { MAX_EVIDENCE_PER_BLOCK, validateBlockStructure } from '../src/consensus/validate.ts';
 import { sha256, toHex } from '../src/crypto/hash.ts';
-import { keyPairFromSeed, sign, signContext } from '../src/crypto/keys.ts';
+import { DEFAULT_SCHEME, keyPairFromSeed, Scheme, sign, signContext } from '../src/crypto/keys.ts';
 import { Mempool } from '../src/mempool.ts';
 import { BlockExecutor } from '../src/node/executor.ts';
 import { heapLimitFlag } from '../src/node/memory.ts';
@@ -714,7 +714,16 @@ describe('gossip and block validation', () => {
 
     // A set of the largest size is accepted and one more is not; two commits of that size, with the largest
     // signatures, and the largest block data a genesis may set fit one frame with room to spare.
-    const entries = Array.from({ length: MAX_VALIDATORS + 1 }, (_, i) => ({ publicKey: keyPairFromSeed(seedFor(`r5/many/${i}`)).publicKey, power: 1n }));
+    // A Falcon key takes sixty milliseconds to make, and nothing here signs: two thousand that differ in their last
+    // number, each a key the scheme accepts, stand for them.
+    const one = keyPairFromSeed(seedFor('r5/many/0')).publicKey;
+    const numbered = (i: number) => {
+      const pk = one.slice();
+      pk[pk.length - 2] = (pk[pk.length - 2]! & 0xc0) | (i >> 8);
+      pk[pk.length - 1] = i & 0xff;
+      return pk;
+    };
+    const entries = Array.from({ length: MAX_VALIDATORS + 1 }, (_, i) => ({ publicKey: DEFAULT_SCHEME === Scheme.falcon512 ? numbered(i) : keyPairFromSeed(seedFor(`r5/many/${i}`)).publicKey, power: 1n }));
     expect(ValidatorSet.create(entries.slice(0, MAX_VALIDATORS)).size).toBe(MAX_VALIDATORS);
     expect(() => ValidatorSet.create(entries)).toThrow(/2001 validators exceed the limit 2000/);
     const mlDsaSignature = 2421;

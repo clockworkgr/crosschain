@@ -78,7 +78,7 @@ u64 like every other amount; shares are scaled so rounding is negligible (sectio
 
 | type | id | fields | indices |
 |---|---|---|---|
-| validator | 7 | operator (account id), consensusKey (tagged: 1313 B under ML-DSA-44, 34 B under secp256k1), tokens, shares, status (candidate, jailed, tombstoned), jailedUntil (ms), createdHeight | byOperator (unique, authenticated), byConsensusAddress (unique, authenticated; key = sha256(consensusKey)), byPower (non-unique, authenticated; key = 2^64-1 - tokens, so an ascending scan is descending power) |
+| validator | 7 | operator (account id), consensusKey (tagged: 1313 B under ML-DSA-44, 898 B under Falcon-512, 34 B under secp256k1), tokens, shares, status (candidate, jailed, tombstoned), jailedUntil (ms), createdHeight | byOperator (unique, authenticated), byConsensusAddress (unique, authenticated; key = sha256(consensusKey)), byPower (non-unique, authenticated; key = 2^64-1 - tokens, so an ascending scan is descending power) |
 | delegation | 8 | delegator (account id), validator (validator id), shares | byDelegatorValidator (unique, authenticated), byValidator (non-unique, authenticated) |
 | unbonding | 9 | delegator, validator, tokens, creationHeight, completion (ms) | byCompletion, byDelegatorValidator, byValidator (all non-unique, authenticated) |
 | redelegation | 10 | delegator, source, destination, tokens (the amount moved, less what slashes of the source have cut from it), creationHeight, completion (ms) | byCompletion, byDelegatorSourceDestination, byDelegatorDestination, bySource (all non-unique, authenticated) |
@@ -134,7 +134,7 @@ genesis:
 
 | parameter | default | note |
 |---|---|---|
-| maxValidators | 21 | active set size; a commit costs `48 + N + S × signatureSize` bytes for N slots and S signatures, the signature 2421 B under ML-DSA-44 or 65 B under secp256k1, tag included |
+| maxValidators | 21 | active set size; a commit costs `48 + N + S × signatureSize` bytes for N slots and S signatures, the signature 2421 B under ML-DSA-44, 667 B under Falcon-512 or 65 B under secp256k1, tag included |
 | unbondingPeriodMs | 604 800 000 (7 d) | also the evidence age; a light client's trusting period must stay below it, which is the client's own setting (nothing checks it against the chain) |
 | minSelfBond | 10 000 | operator's own delegation; below it the validator leaves the active set, unslashed |
 | minDelegation | 10 | floor on any delegate or redelegate amount |

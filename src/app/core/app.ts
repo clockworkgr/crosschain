@@ -773,8 +773,9 @@ export class CoreApp implements Application {
       verified = new Map();
       this.sigCache.set(txKey, verified);
     }
-    // A set, never a replacement: two valid signatures by one key over one body can be in flight at once (this
-    // chain's signer is deterministic, but a hedged signer or any other can make a second valid one), and a later
+    // A set, never a replacement: two valid signatures by one key over one body can be in flight at once (under
+    // Falcon every signing gives another; under the other schemes this chain's signer gives one, and a hedged signer
+    // or any other can make a second), and a later
     // one should not cost the earlier its cache entry. Past a few the oldest goes; a transaction in flight holds
     // its own verified signers, so that costs at most a second verification.
     let hashes = verified.get(address);

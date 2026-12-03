@@ -1,12 +1,13 @@
 # 15. The tests
 
 `npm test` runs `vitest run` (the `test` script in `package.json`) over every file matching
-`test/**/*.test.ts`: thirty-three files, 344 cases, about 12,000 lines counting the shared harness
+`test/**/*.test.ts`: thirty-three files, 346 cases, about 12,000 lines counting the shared harness
 in `test/helpers.ts` and the setup file. The whole suite takes about two minutes under the
 default ML-DSA-44 keys; nearly all of that time is the network scenarios, which run real
 consensus timers. The same suite runs
-on the chain's other signature scheme with `CHAIN_SCHEME=secp256k1 npm test` (343 passing and
-one skipped, the case that is about ML-DSA signing): every testnet and application genesis the
+on the chain's other signature schemes with `CHAIN_SCHEME=secp256k1 npm test` (345 passing and
+one skipped, the case that needs a second valid signature over one body, which the test does
+not build for that scheme) and `CHAIN_SCHEME=falcon-512 npm test` (346 passing): every testnet and application genesis the
 suites build names the scheme `DEFAULT_SCHEME` resolves to ([chapter 2](02-crypto.md)), and
 every key is derived with it. It also runs with the object database's accelerators turned off
 from the start: `INDEX_TREES=0 npm test` drops every secondary index's B+ tree, `TREES=0 npm test`
@@ -16,8 +17,8 @@ all four combinations pass. One file: `npx vitest run test/staking.test.ts`. One
 substring of its title: `npx vitest run test/consensus.test.ts -t partition`. The nodes are
 silent unless you ask: `LOG=debug npm test` (or `info`, `warn`) turns on the per-node logger
 through `testLogger`. The files are organised by layer, in the order of this tutorial: `units`,
-`store`, `arena` and `db` cover what sits under the engine, and `schemes` the two signature
-schemes from a key pair up to a chain running on the second one; `network`, `consensus`,
+`store`, `arena` and `db` cover what sits under the engine, and `schemes` the three signature
+schemes from a key pair up to a chain running on each of the two that are not the default; `network`, `consensus`,
 `recovery` and `engine` run the engine on the toy key-value application, and `memory` covers the
 memory guard and the collection scheduler, its node case on the core application so that the
 guard's dials on the object database show; `chain`, `app`, `staking`, `staking-net`, `fees` and
@@ -162,7 +163,7 @@ a node takes none from its own configuration ([chapter 8](08-node.md)). `skipSta
 and "late joiner" scenarios. `scheme` is the signature scheme the validator and node keys are
 derived with and the genesis names; it defaults to `DEFAULT_SCHEME`, which is `CHAIN_SCHEME`
 from the environment or ML-DSA-44, and only `test/schemes.test.ts` passes one explicitly
-(`Scheme.secp256k1`). `appState` is the application's genesis document; as a function
+(`Scheme.secp256k1`, and in a second run of the same case `Scheme.falcon512`). `appState` is the application's genesis document; as a function
 it receives the validator public keys, which is how the staking network test puts the engine's
 keys into the application's validator list. `engineValidators: false` leaves `validators` out
 of the engine genesis entirely, so the application must hand the engine the set from
@@ -416,8 +417,10 @@ truncation, no ignored tail, no length a peer can use to exhaust memory.
 **`it('round-trips p2p messages')`**. Five wire messages (`addrRequest`, `addrResponse`,
 `status`, `inv`, `reject`) pass through `encodeMessage` and `decodeMessage` unchanged.
 
-**`it('signs deterministically and binds the context')`** (describe `keys and signatures`). Two
-signatures of the same message under the same context are byte-identical; the signature
+**`it('signs deterministically, or with fresh randomness under Falcon, and binds the context')`** (describe `keys and signatures`). Two
+signatures of the same message under the same context are byte-identical, unless the key is a
+Falcon-512 one (`CHAIN_SCHEME=falcon-512`): then they differ, that scheme drawing fresh
+randomness for each, and the second verifies like the first. The signature
 verifies under its context and fails under `signContext('c', 'vote')` (another purpose), under
 `signContext('other', 'tx')` (another chain) and over a different message. This is domain
 separation: a signature made for a transaction on one chain can never be replayed as a vote or
@@ -514,26 +517,55 @@ every transaction).
 
 ### test/schemes.test.ts
 
-Five tests on the two signature schemes ([02](02-crypto.md)), from a key pair up to a chain
-running on the second one. The first four are unit tests under `describe('signature schemes')`;
-the fifth runs a testnet under `describe('a chain on secp256k1')`, with an `RpcServer` stopped
+Seven tests on the three signature schemes ([02](02-crypto.md)), from a key pair up to a chain
+running on each of the two that are not the default. The first five are unit tests under `describe('signature schemes')`;
+the other two are one case run twice: `describe.each` over secp256k1 (65-byte signatures) and
+Falcon-512 (667) gives `describe('a chain on secp256k1')` and `describe('a chain on falcon-512')`,
+each running a testnet, with an `RpcServer` stopped
 before the network in `afterEach`. These, a few regression cases in `test/review3.test.ts` (off-curve secp256k1 keys, a restart on
-a secp256k1 genesis, a handshake between nodes of the two schemes, a keystore holding both) and
-the hedged signature in `test/review.test.ts`, with `test/review5-app.test.ts`'s validator key of another scheme than the set's, are the cases that name a scheme explicitly;
+a secp256k1 genesis, a handshake between nodes of two schemes, a keystore holding both) and
+the second signature in `test/review.test.ts`, with `test/review5-app.test.ts`'s validator key of another scheme than the set's, are the cases that name a scheme explicitly;
 everything else in the suite follows `DEFAULT_SCHEME`.
 
 **`it('signs and verifies under each scheme, with tagged keys and signatures that tell them apart')`**.
-For each of `Scheme.mlDsa44` and `Scheme.secp256k1`: a key pair from
+For each of `Scheme.mlDsa44`, `Scheme.secp256k1` and `Scheme.falcon512`: a key pair from
 `keyPairFromSeed(seed, scheme)` reports that scheme, its public key starts with the scheme's tag
 byte and is `publicKeySize(scheme)` long; a signature over a message starts with the same tag
 and is `signatureSize(scheme)` long; it verifies under its context and fails under the `vote`
-context, over a changed message and with one bit flipped; signing again gives identical bytes,
-so both schemes are deterministic; the key and signature written with `fixed` decode back
+context, over a changed message and with one bit flipped; signing again gives identical bytes
+under ML-DSA-44 and secp256k1, which are deterministic, and other bytes under Falcon-512, which
+draws fresh randomness for each signature, and the second signature verifies in every case; the key and signature written with `fixed` decode back
 through `decodePublicKey` and `decodeSignature`, which read the size from the tag; and
-`generateSeed(scheme)` yields a seed whose key pair is of that scheme. Then one seed under both
-schemes: two different addresses, and neither key verifies the other's signature. `schemeOf`
+`generateSeed(scheme)` yields a seed whose key pair is of that scheme. Then one seed under the three
+schemes: three different addresses, and of the nine pairs of signer and key only a key's own signature verifies. `schemeOf`
 names a key's scheme, `isPublicKey` refuses a truncated key, and a key or a signature whose
 first byte is `9` or `0` throws `unknown signature scheme`.
+
+**`it('takes a Falcon key only with its header and every number in range, a signature only whole, and makes a key once for a seed')`**.
+A Falcon-512 key pair from `seedFor('schemes/falcon')`. Its tagged public key, its tagged secret
+key and `signatureSize(Scheme.falcon512)` are 898, 1,282 and 667 bytes, and eight signatures of
+one message are all 667 long: the padded form gives every signature one length whatever it
+compresses to. `isPublicKey` takes the key. With its header byte (the byte after the tag) set to
+`0x0a`, which is Falcon-1024's, to `0x00` or to `0x08`, it does not. `withNumber(index, value)`
+writes the 14 bits of one of the key's 512 numbers, counting bits from the start of the tagged
+key past the tag and the header. For the first, the 256th and the last number, a value of
+12,289 (q itself) or 16,383 (all ones) makes a key `isPublicKey` refuses and under which a
+signature of the true key does not verify; 12,288, the largest allowed, makes a key that
+`isPublicKey` takes and `decodePublicKey` reads, though the signature does not verify under it,
+being another signer's key. The key cut by a byte or with one added is refused. Then the
+signature: cut to 666 bytes, with a byte added, with a bit flipped in its last byte (padding),
+in its header or in the first or last byte of its nonce, or all zeros behind the tag, it does
+not verify. The context: a signature over context `ab` and message `c` does not verify for
+context `a` and message `bc`, since the context is signed with its length in front. Last the
+memory of keys made ([02](02-crypto.md)): a pair from `seedFor('schemes/falcon/again')` has its
+secret and public key filled with zeros by the test; a second pair from the same seed has the
+first one's public key all the same, and has its arrays zeroed too; a third has it still, its
+address is `addressOf` of its public key, and its secret key signs. So a seed gives one key
+whether the key is made or remembered, and a caller that changes what it was given changes
+only that. Fifty more calls for that seed then take less time together than making the key
+took (`performance.now()` around each): the search is run once for a seed. The case ends on a vector: the address of the key the seed of thirty-two bytes `7`
+makes is a fixed hex string, since what a chain's genesis names must be what the seed makes on
+any machine.
 
 **`it('refuses the high-S twin of a secp256k1 signature, so no one but the signer can make a second valid one')`**.
 ECDSA admits two `s` values for every signature, `s` and `n - s`; the test rebuilds the twin
@@ -542,18 +574,20 @@ verifies. Without low-S enforcement anyone relaying a transaction could rewrite 
 and give it a second valid encoding and a second hash.
 
 **`it('keeps each key's scheme in the keystore, reads a version 1 file as ML-DSA-44 and writes it as version 2')`**. A
-keystore gets `ml` with ML-DSA-44, named explicitly whatever `CHAIN_SCHEME` says, and `ec` with
-secp256k1; reopened, `get` returns each
-in its scheme with the same public key, and `list()` reports both schemes. The file on disk
+keystore gets `ml` with ML-DSA-44, named explicitly whatever `CHAIN_SCHEME` says, `ec` with
+secp256k1 and `fn` with Falcon-512; reopened, `get` returns each
+in its scheme with the same public key, the Falcon-512 one signs a message that verifies, and
+`list()` reports the three schemes. The file on disk
 says `version: 2`. Then the version is set to 1 and the `scheme` field is deleted from `ml`'s
 record, as a file written before there were two schemes would look; reopened again, the
 handle's `version` is 1 and `ml` is ML-DSA-44 in both `get` and `list`. Reading wrote nothing:
 the file is still the one the test wrote. `add('new', undefined, Scheme.secp256k1)` on that
-handle then writes it as version 2 with a scheme beside every key, `ml-dsa-44`, `secp256k1`
-and `secp256k1`, and `ml` opens to the same public key. Then the version 1 file is written
+handle then writes it as version 2 with a scheme beside every key, `ml-dsa-44`, `secp256k1`,
+`falcon-512` and `secp256k1`, and `ml` opens to the same public key. Then the version 1 file is written
 again under another name, `gone.json`, opened, and removed while the handle is open;
 `add('later', undefined, Scheme.secp256k1)` on that handle writes the file anew from the
-handle's own keys, as version 2 with the schemes `ml-dsa-44`, `secp256k1` and `secp256k1`, and
+handle's own keys, as version 2 with the schemes `ml-dsa-44`, `secp256k1`, `falcon-512` and
+`secp256k1`, and
 `ml` opens from it to the same public key: a handle that read a version 1 file names every
 key's scheme when it writes, also when the file is no longer there to read. Last the `scheme` field is deleted from
 `ec` in the version 2 file: `get('ec')` throws `/names no scheme/`, `list()` throws
@@ -564,16 +598,20 @@ with `signatureScheme: 'secp256k1'` and an ML-DSA key throws `/not a secp256k1 k
 scheme named (ML-DSA-44) and a secp256k1 key throws `/not a ml-dsa-44 key/`; the matching pairs
 produce a chain state whose `scheme` is the tag named ([03](03-types.md)).
 
-**`it('runs on secp256k1 keys end to end and refuses keys and signatures of the other scheme')`**.
-`makeTestnet` with `scheme: Scheme.secp256k1`, four core-application validators and a faucet
-whose key is secp256k1. At height 3 the chain state's `scheme` and node 0's `nodeKey.scheme` are
-secp256k1, and the commit of block 2 holds signatures of `signatureSize(Scheme.secp256k1)`, 65
-bytes, a tag and 64 bytes against 2,421 for ML-DSA-44; `status` over an `RpcServer` reports
-`signatureScheme: 'secp256k1'` ([12](12-rpc.md)). An `accountCreate` for alice with a secp256k1
-key, signed by the faucet, is `added` and alice exists. The same operation with an ML-DSA key in
-the authority is refused with `/must be a secp256k1 key/`; a `validatorCreate` with an ML-DSA
-consensus key with `/consensus key must be a secp256k1 key/`; and a transfer signed by the
-faucet's seed under ML-DSA-44, relabelled with the faucet's secp256k1 address, with
+**`it('runs on its keys end to end and refuses keys and signatures of another scheme')`**, under
+`describe.each(...)('a chain on $name')`, so once as `a chain on secp256k1` and once as
+`a chain on falcon-512`; each row gives the scheme's name, its tag and its tagged signature size,
+65 or 667.
+`makeTestnet` with that `scheme`, four core-application validators and a faucet
+whose key is of it. At height 3 the chain state's `scheme` and node 0's `nodeKey.scheme` are
+the scheme, `signatureSize(scheme)` is the row's size, and every signature in the commit of block 2
+is of that size, a tag and 64 bytes or a tag and 666 against 2,421 for ML-DSA-44, with at least
+three of the four present; `status` over an `RpcServer` reports
+the scheme's name as `signatureScheme` ([12](12-rpc.md)). An `accountCreate` for alice with a key
+of the chain's scheme, signed by the faucet, is `added` and alice exists. The same operation with an ML-DSA key in
+the authority is refused with `must be a <name> key`; a `validatorCreate` with an ML-DSA
+consensus key with `consensus key must be a <name> key`; and a transfer signed by the
+faucet's seed under ML-DSA-44, relabelled with the faucet's address on this chain, with
 `/another scheme/`: the scheme check runs before any verification work ([11](11-application.md)).
 
 ### test/store.test.ts
@@ -1542,7 +1580,10 @@ two transfer fees.
 
 **`it('keeps in the mempool a transaction checked between a block and the pass over the pool that follows it')`**.
 A `Mempool` over the application of `withAlice()`, and `send(n)`, a transfer of 100 from
-alice with an expiration of its own so that each is a different transaction. `send(1)` is
+alice with an expiration of its own so that each is a different transaction. `send` signs each
+once and keeps the bytes in a map, so that `send(1)` is the same transaction every time the
+test names it: a scheme that signs with fresh randomness (Falcon-512) gives other bytes, and so
+another hash, the second time. `send(1)` is
 `added`. Then `block(app, [])` finalizes and commits an empty block on the application while
 the pool is told nothing, which is the state a node is in between `finalizeBlock` and the
 executor's call of `update`; `send(2)` is `added` in that gap, and so applied to the pending
@@ -2455,7 +2496,9 @@ fails the test at the prevote of round 3: the guard refuses to sign it.
 
 Fifteen tests on the evidence that is not two votes of the height a node is in, on the votes one peer may have verified, and on a validator whose signing is held
 ([03](03-types.md), [04](04-consensus.md)). The helpers sign votes, proposal heads and whole
-proposals with one of four fixed keys. `equal` is a set of the four with power 1 each, and
+proposals with one of four fixed keys, each through `signOnce(bytes, by, context)`, which keeps
+one signature for one content by one key however often a test asks: under Falcon-512 signing
+again gives other bytes, and the tests compare what they made with what came back. `equal` is a set of the four with power 1 each, and
 `pre(i, round, hash, polRound)` a prevote of the validator at index `i` of it for height 7.
 `machine()` is the single `Consensus` of the last amnesia case: height 1, the validator under
 test with power 1 beside three of power 10 played by the test, timeouts of ten minutes, and an
@@ -2746,8 +2789,8 @@ unit tests, many on a `CoreApp` with one genesis validator `opa` (consensus key 
 5% double-sign slash; six run on a network. The later cases reach into more of the system than
 the first, which shows in the file's imports: `Mempool` and `Application` for the pool,
 `MemoryKv`, `KvWriter`, `KvEnv` and `KvBlockStore` for the store, `WorkerVerifier`, `sign` and
-`signContext` for the verification pool, `ml_dsa44` from the post-quantum library for a hedged
-signature, `bond` and `reward` for the exchange-rate edges, `checkStakingParameters` with
+`signContext` for the verification pool and for a second signature, `ml_dsa44` from the post-quantum library for a hedged
+one, `bond` and `reward` for the exchange-rate edges, `checkStakingParameters` with
 `MAX_DURATION_MS` and `MAX_SHARE_SUPPLY` for the parameter bounds, `ValidatorSet` for the
 total-power bound, `KvStoreApp` for the toy application's validator updates, `decodeMessage`
 and `VoteType` for filtering consensus traffic, `LightClient`, `NodeProvider` and `headerHash`
@@ -2789,13 +2832,14 @@ the block was decided. One slashed to zero tokens with 1,000 shares still outsta
 `reward` return `false`: there is no rate to mint commission at, and the pool keeps the reward.
 
 **`it('accepts both valid signatures a key can make over one body, whichever was seen first')`**.
-The chain's own signer is deterministic, but FIPS 204's default is hedged, so the test signs
+Under ML-DSA-44 the chain's own signer is deterministic, but FIPS 204's default is hedged, so the test signs
 the same body a second time with `ml_dsa44.sign` and fresh entropy and gets different valid
 bytes, prefixed with the `Scheme.mlDsa44` tag before they go into the transaction, as every
-signature on the wire is. The case is declared with `it.skipIf(DEFAULT_SCHEME !== Scheme.mlDsa44)`:
-it is about ML-DSA signing, and it is the one case `CHAIN_SCHEME=secp256k1 npm test` skips.
-`checkTx` admits the hedged copy, so the cache has seen that one; a block carrying the
-deterministic copy first and the hedged one second gives `['ok', 'duplicate transaction']`.
+signature on the wire is. Under Falcon-512 every signature is made with fresh randomness, and
+the test signs the body again with the chain's own `sign`. The case is declared with `it.skipIf(DEFAULT_SCHEME === Scheme.secp256k1)`:
+the test builds no second signature for that scheme, and it is the one case `CHAIN_SCHEME=secp256k1 npm test` skips.
+`checkTx` admits the second copy, so the cache has seen that one; a block carrying the
+first copy first and the other second gives `['ok', 'duplicate transaction']`.
 The first is accepted although it was never checked (its signature verifies and is cached in
 its own right), and the second is the same transaction again. A cache keyed per signer and
 signature, holding a set rather than one hash, is what lets both coexist.
@@ -3073,7 +3117,7 @@ Thirteen regressions for the findings of the review of the paging and scheme com
 guard, the node and the signature schemes. They are listed here by group and title, without
 the walk-through the other suites have. `the signature cache`: "keeps a block result the same
 when shedding clears the cache while the block verifies" and "holds a bounded number of
-signatures however many valid variants of one body arrive". `the heap limit`: "is the one Node
+signatures however many valid variants of one body arrive" (a variant is another valid signature by the same key over the same body, made with a fresh nonce: under ML-DSA-44 and secp256k1 through the library with extra entropy, under Falcon-512 by signing again, every signature of that scheme being another). `the heap limit`: "is the one Node
 applies: the command line over NODE_OPTIONS, quoted options, either spelling" and "set by the
 operator in any spelling keeps `start` from putting its own over it". `the arena of a node`:
 "is held to what the machine has beside a full heap, a slab at least, unless the operator says
@@ -3837,7 +3881,10 @@ no evidence, so a block whose one transaction is `room` bytes long encodes its t
 evidence to exactly 65,536 bytes: it passes, and with `room + 1` bytes the answer is
 `block too large`, whatever the header and the commit weigh. Then the set: `ValidatorSet.create`
 with `MAX_VALIDATORS` entries of power 1 gives a set of 2,000, and with one more throws
-`/2001 validators exceed the limit 2000/`. Last, a sum: `MAX_BLOCK_BYTES`, two commits of
+`/2001 validators exceed the limit 2000/`. The 2,001 keys are each made from a seed, except
+under Falcon-512, where a key takes sixty milliseconds to make and nothing here signs: there
+one key is made and the rest are copies of it that differ in the last number, each a key the
+scheme accepts. Last, a sum: `MAX_BLOCK_BYTES`, two commits of
 `MAX_VALIDATORS` signatures of 2,421 bytes with 16 bytes allowed beside each, and 64 KiB more
 are less than `MAX_FRAME`, so the largest block a genesis may allow fits one frame with the two
 commits it travels with.
@@ -3867,7 +3914,9 @@ first and `3.700` reads 3, 2 newest first, and a log opened over the store reads
 as the one that went through the failure does.
 
 **`it('throws out of commit() where it is called, and the block is written by the next commit() with its history')`**.
-An application on a `FlakyKv` and a control on a store that never fails apply the same blocks.
+An application on a `FlakyKv` and a control on a store that never fails apply the same blocks,
+the same bytes: each block's transactions are signed once and given to both, since signed apart
+under a scheme that signs with fresh randomness the two would record different transaction hashes.
 After block 2 is finalized the next write is set to fail: `app.commit()` throws `disk full`
 where it is called, not as a rejected promise, and an application opened on the store is at
 height 1. `commit()` called again writes the block. After a third block the account histories
@@ -3968,8 +4017,8 @@ removes alice (refused, `/last validator/`), adds bob at `MAX_TOTAL_POWER` (refu
 the second fails, bob then being the last, and the one update is alice at power 0.
 
 **`it('refuses a validator key of another scheme than the set\'s')`**. A key pair is derived
-under the scheme the suite is not running on, secp256k1 under the default and ML-DSA-44 under
-`CHAIN_SCHEME=secp256k1`. `checkTx` of a `val:` transaction with that key at power 5 fails with
+under a scheme the suite is not running on, secp256k1 under the default and ML-DSA-44 under
+`CHAIN_SCHEME=secp256k1` or `CHAIN_SCHEME=falcon-512`. `checkTx` of a `val:` transaction with that key at power 5 fails with
 `/key must be a .* key/`. A block of that transaction followed by one adding bob at power 5
 has results failed and succeeded, and its one update is bob's.
 
@@ -4213,8 +4262,10 @@ Pitfalls the existing tests have already met:
 - **Keys.** Derive every key from `seedFor` with a prefix unique to your file, so a faucet in one
   file is never the faucet of another, and in the chain's scheme: `keyPairFromSeed(seed)` with no
   scheme follows `DEFAULT_SCHEME`, which is what `makeTestnet` and the hand-written genesis
-  documents name, so a test that passes no scheme anywhere runs correctly under either
-  `CHAIN_SCHEME`; a key made with an explicit scheme the chain does not use is refused the moment
+  documents name, so a test that passes no scheme anywhere runs correctly under any
+  `CHAIN_SCHEME`, provided it does not expect two signings of one content to give the same bytes
+  (they do not under Falcon-512: sign once and keep the result, as `signOnce` in
+  `test/faults.test.ts` does); a key made with an explicit scheme the chain does not use is refused the moment
   a transaction names it. The validator and node keys of a testnet are `net.validatorSeed(i)` and
   `net.nodeSeed(i)`; a node created as a full node becomes a validator only by recreating it with
   `validatorSeed`.

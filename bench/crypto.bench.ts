@@ -1,4 +1,4 @@
-/** The two signature schemes and sha256: the floor under everything else. */
+/** The three signature schemes and sha256: the floor under everything else. */
 import { cpus } from 'node:os';
 import { sha256 } from '../src/crypto/hash.ts';
 import { keyPairFromSeed, Scheme, schemeName, sign, signContext, verify, type SchemeTag } from '../src/crypto/keys.ts';
@@ -12,12 +12,14 @@ export async function run(): Promise<void> {
   const msg = randomBytes(256);
   const threads = Math.max(1, cpus().length - 1);
   const pool = new WorkerVerifier();
-  for (const scheme of [Scheme.mlDsa44, Scheme.secp256k1] as SchemeTag[]) {
+  for (const scheme of [Scheme.mlDsa44, Scheme.secp256k1, Scheme.falcon512] as SchemeTag[]) {
     const name = schemeName(scheme);
     const kp = keyPairFromSeed(seed('crypto'), scheme);
     const sig = sign(msg, kp.secretKey, ctx);
     fact(`${name}: public key / signature / secret key (tag included)`, `${kp.publicKey.length} / ${sig.length} / ${kp.secretKey.length} bytes`);
-    await bench(`${name}: keyPairFromSeed`, {}, () => keyPairFromSeed(seed('crypto'), scheme));
+    // A seed not seen before each time: a Falcon key made once is remembered.
+    let n = 0;
+    await bench(`${name}: keyPairFromSeed`, {}, () => keyPairFromSeed(seed(`crypto/${n++}`), scheme));
     await bench(`${name}: sign (256 B message)`, {}, () => sign(msg, kp.secretKey, ctx));
     await bench(`${name}: verify, inline`, {}, () => verify(sig, msg, kp.publicKey, ctx));
     const jobs = Array.from({ length: 256 }, () => ({ sig, msg, publicKey: kp.publicKey, context: ctx }));

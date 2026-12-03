@@ -31,15 +31,26 @@ const CHAIN = 'faults';
 const block = (fill: number) => new Uint8Array(32).fill(fill);
 const keys = [0, 1, 2, 3].map((i) => keyPairFromSeed(seedFor(`faults/val/${i}`)));
 
+/**
+ * One signature for one content by one key, however often a test asks: a scheme that signs with fresh randomness
+ * (Falcon) gives other bytes each time, and the tests compare what they made with what came back.
+ */
+const signedOnce = new Map<string, Uint8Array>();
+function signOnce(bytes: Uint8Array, by: KeyPair, context: Uint8Array): Uint8Array {
+  const k = `${toHex(by.address)}/${toHex(context)}/${toHex(bytes)}`;
+  let s = signedOnce.get(k);
+  if (!s) signedOnce.set(k, (s = sign(bytes, by.secretKey, context)));
+  return s;
+}
 function signedVote(v: UnsignedVote, by: KeyPair, chainId = CHAIN): Vote {
-  return { ...v, signature: sign(voteSignBytes(chainId, v), by.secretKey, signContext(chainId, 'vote')) };
+  return { ...v, signature: signOnce(voteSignBytes(chainId, v), by, signContext(chainId, 'vote')) };
 }
 function head(by: KeyPair, height: bigint, round: number, polRound: number, hash: Uint8Array, chainId = CHAIN): ProposalHead {
-  return { polRound, blockHash: hash, signature: sign(proposalHeadSignBytes(chainId, height, round, polRound, hash), by.secretKey, signContext(chainId, 'proposal')) };
+  return { polRound, blockHash: hash, signature: signOnce(proposalHeadSignBytes(chainId, height, round, polRound, hash), by, signContext(chainId, 'proposal')) };
 }
 function signedProposal(by: KeyPair, height: bigint, round: number, polRound: number, b: Block, chainId = CHAIN): Proposal {
   const unsigned = { height, round, polRound, block: b };
-  return { ...unsigned, signature: sign(proposalSignBytes(chainId, unsigned), by.secretKey, signContext(chainId, 'proposal')) };
+  return { ...unsigned, signature: signOnce(proposalSignBytes(chainId, unsigned), by, signContext(chainId, 'proposal')) };
 }
 
 /** Four validators of equal power, and a prevote of the one at an index of the set. */

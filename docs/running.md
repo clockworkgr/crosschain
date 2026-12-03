@@ -8,7 +8,7 @@ the subject of the [tutorial](tutorial/00-overview.md); design decisions are in
 ## 1. Requirements and installation
 
 - Node 24 or later. The code is TypeScript run directly by Node; there is no build step.
-- `npm install` fetches four runtime dependencies, `@noble/post-quantum` (ML-DSA-44
+- `npm install` fetches four runtime dependencies, `@noble/post-quantum` (ML-DSA-44 and Falcon-512
   signatures), `@noble/curves` (secp256k1 signatures), `lmdb` (the on-disk store, the one
   direct dependency that needs native code) and `stream-json` (streaming parser for large
   genesis files), and three development tools (TypeScript for `npm run typecheck`, Vitest for
@@ -17,8 +17,9 @@ the subject of the [tutorial](tutorial/00-overview.md); design decisions are in
 ```sh
 git clone <this repository> crosschain && cd crosschain
 npm install
-npm test                 # 344 tests, about two minutes
-CHAIN_SCHEME=secp256k1 npm test   # the same suite on secp256k1 keys (one ML-DSA-only case is skipped)
+npm test                 # 346 tests, about two minutes
+CHAIN_SCHEME=secp256k1 npm test   # the same suite on secp256k1 keys (one case, which needs a second signature over one body, is skipped)
+CHAIN_SCHEME=falcon-512 npm test  # the same suite on Falcon-512 keys
 INDEX_TREES=0 npm test   # the same suite with every index B+ tree dropped from the start: lookups and scans through the store
 TREES=0 npm test         # and with every Merkle tree dropped: roots and proofs from the stored chunks and nodes; the two combine
 npm run typecheck
@@ -37,14 +38,14 @@ The script starts the given number of validators inside one process on an in-mem
 opens a JSON-RPC server on node 0 (`RPC_PORT` changes the port), and drives the application from
 a faucet account: every second it registers an account, pays one, or delegates to a validator.
 It prints heights, voting powers, mempool size, account count and balances once a second, and
-at the end verifies an object proof against the app hash. `CHAIN_SCHEME=secp256k1` in the
-environment runs it on secp256k1 keys instead of ML-DSA-44; the same variable switches the
+at the end verifies an object proof against the app hash. `CHAIN_SCHEME=secp256k1` or `CHAIN_SCHEME=falcon-512` in the
+environment runs it on keys of that scheme instead of ML-DSA-44; the same variable switches the
 tests and the benchmarks, while a node started from a directory ignores it and follows its
 genesis (section 6). While it runs, the CLI's query commands (`show`, `account`, `history`,
 `tx`, `verify-tx`, `parameters`, `proposals`, `light`) work against it. The script keeps its
 keys in memory and writes no keystore, so a command that signs needs one made by hand: the
 faucet's seed is the SHA-256 of the text `faucet` and operator N's that of `opN`, which
-`keys import <name> <seedHex>` takes (with `--scheme` when the script runs on secp256k1), and
+`keys import <name> <seedHex>` takes (with `--scheme` when the script runs on another scheme than ML-DSA-44), and
 the command then names the file with `--keystore`. `create-validator` needs a node directory
 and does not work against the script.
 
@@ -60,10 +61,11 @@ node src/cli.ts show http://127.0.0.1:26657
 export CHAIN_PASSPHRASE=testnet
 node src/cli.ts init ./testnet 4 26656                      # ML-DSA-44 signatures
 node src/cli.ts init ./testnet 4 26656 --scheme secp256k1   # or secp256k1; one scheme per chain
+node src/cli.ts init ./testnet 4 26656 --scheme falcon-512  # or Falcon-512
 node src/cli.ts init ./testnet 4 26656 --max-block-bytes 1048576   # or with blocks of 1 MiB; 4 MiB without the flag
 ```
 
-`init [dir] [validators] [basePort] [--scheme ml-dsa-44|secp256k1] [--max-block-bytes <n>]` (by default `testnet`, 4 validators and base port 26656) writes:
+`init [dir] [validators] [basePort] [--scheme ml-dsa-44|secp256k1|falcon-512] [--max-block-bytes <n>]` (by default `testnet`, 4 validators and base port 26656) writes:
 
 | path | content |
 |---|---|
@@ -74,7 +76,8 @@ node src/cli.ts init ./testnet 4 26656 --max-block-bytes 1048576   # or with blo
 Ports go up in steps of two from `basePort`: node 0 listens for peers on 26656 and serves RPC on
 26657, node 1 on 26658 and 26659, and so on. `--scheme` fixes the signature scheme of every key
 and signature on the chain, ML-DSA-44 when absent (section 6); every key `init` makes, in the
-keystore and in the node directories, is of it. `--max-block-bytes` sets the chain's block size,
+keystore and in the node directories, is of it. Under `falcon-512` `init` takes longer, since
+each key takes about 60 ms to make where the other schemes take under a millisecond. `--max-block-bytes` sets the chain's block size,
 `consensus.maxBlockBytes` in the genesis (section 6): a whole number from 65,536 to 16,777,216.
 Without the flag the genesis has no such field and the chain uses 4 MiB (4,194,304). The value is
 checked before anything is written, so one outside the range makes no directory: `init` prints
@@ -197,12 +200,12 @@ account.
 
 | command | what it does |
 |---|---|
-| `init [dir=./testnet] [validators=4] [basePort=26656] [--scheme ml-dsa-44\|secp256k1] [--max-block-bytes <n>]` | writes a genesis, a keystore and one directory per validator, every key of the named scheme, ML-DSA-44 when absent; `--max-block-bytes` sets the chain's block size in the genesis, 65,536 to 16,777,216, 4 MiB when absent (section 3.1) |
+| `init [dir=./testnet] [validators=4] [basePort=26656] [--scheme ml-dsa-44\|secp256k1\|falcon-512] [--max-block-bytes <n>]` | writes a genesis, a keystore and one directory per validator, every key of the named scheme, ML-DSA-44 when absent; `--max-block-bytes` sets the chain's block size in the genesis, 65,536 to 16,777,216, 4 MiB when absent (section 3.1) |
 | `start <nodeDir> [--heap <MiB>] [--arena <MiB>]` | runs a node with its RPC under a heap limit of three quarters of memory, or the given size in MiB (section 3.2); stops cleanly with exit code 3 when the heap nears the limit. `--arena` bounds the encoded objects kept in memory outside the heap (at least 16 MiB; by default what the machine's memory leaves beside the heap limit and 256 MiB), the rest being read from the store (section 12) |
 | `join <dir> <nodeN> <seedAddr> <trustHeight> <trustHash> [basePort=26700]` | writes a directory for a node that joins by state sync from a header the operator trusts (section 9); refuses to touch a directory that already has a `config.json` |
 | `keys list` | names, schemes and addresses in the keystore (`--keystore <path>`, default `./keystore.json`, for every `keys` command) |
-| `keys add <name> [--scheme ml-dsa-44\|secp256k1]` | generates a key under that name, of the given scheme (ML-DSA-44 when absent); it must be the chain's, which `status` reports |
-| `keys import <name> <seedHex> [--scheme ml-dsa-44\|secp256k1]` | adds a key from a 32-byte seed, derived under the given scheme (ML-DSA-44 when absent) |
+| `keys add <name> [--scheme ml-dsa-44\|secp256k1\|falcon-512]` | generates a key under that name, of the given scheme (ML-DSA-44 when absent); it must be the chain's, which `status` reports |
+| `keys import <name> <seedHex> [--scheme ml-dsa-44\|secp256k1\|falcon-512]` | adds a key from a 32-byte seed, derived under the given scheme (ML-DSA-44 when absent) |
 | `keys export <name>` | prints a key's seed |
 | `keys remove <name>` | removes a key from the keystore and prints `removed <name> <address>`; the seed goes with the entry, so only an export made beforehand brings the key back. A name that is not there is refused with `no key named <name>` |
 | `show <target>` | chain status, the active validators, and the first 50 accounts by name with their balances |
@@ -344,7 +347,7 @@ a fresh one. Back a node up by copying `data` while the node is stopped.
 | field | meaning |
 |---|---|
 | `chainId` | the chain's identity; signatures are bound to it, so two chains never accept each other's votes or transactions |
-| `signatureScheme` | the signature scheme of every validator key, account key and signature on the chain: `ml-dsa-44` (the default when absent, so an older file keeps its meaning; post-quantum, 1,313-byte keys and 2,421-byte signatures) or `secp256k1` (34-byte keys and 65-byte signatures). `init --scheme` sets it; any other value is refused (`unknown signature scheme "x"; one of ml-dsa-44, secp256k1`). It is written into the chain state and into the application's global properties, which the app hash covers, so it cannot be changed after genesis: nodes whose genesis files name different schemes never agree on a block |
+| `signatureScheme` | the signature scheme of every validator key, account key and signature on the chain: `ml-dsa-44` (the default when absent, so an older file keeps its meaning; post-quantum, 1,313-byte keys and 2,421-byte signatures), `secp256k1` (34-byte keys and 65-byte signatures) or `falcon-512` (post-quantum, 898-byte keys and 667-byte signatures; Falcon as submitted to NIST round 3 and not the FN-DSA standard, which is not final, so the scheme will change in place when it is). `init --scheme` sets it; any other value is refused (`unknown signature scheme "x"; one of ml-dsa-44, secp256k1, falcon-512`). It is written into the chain state and into the application's global properties, which the app hash covers, so it cannot be changed after genesis: nodes whose genesis files name different schemes never agree on a block |
 | `genesisTime` | unix milliseconds; block 1 must be later |
 | `validators` | the engine's initial set, used only when the application supplies none. `init` leaves it out and declares validators in the application genesis instead |
 | `consensus.maxEvidenceAgeMs` | how old evidence of a validator's fault may be; `init` sets the unbonding period. A node running the core application follows the staking unbonding period in force instead, so the two never drift apart |
@@ -440,11 +443,19 @@ where a transaction travels as hex inside a request body of at most 1 MiB, it ca
 under 512 KiB.
 
 Signing keys are of the chain's scheme (section 6): ML-DSA-44, 1,313-byte public keys and
-2,421-byte signatures, or secp256k1, 34-byte keys and 65-byte signatures, each with its one-byte
+2,421-byte signatures, Falcon-512, 898-byte keys and 667-byte signatures, or secp256k1, 34-byte
+keys and 65-byte signatures, each with its one-byte
 scheme tag in front. A transfer with one signature is 2,510 bytes on the wire under ML-DSA-44,
-almost all of it signature, and 154 bytes under secp256k1. A key or signature of the other
+almost all of it signature, 756 bytes under Falcon-512 and 154 bytes under secp256k1. A key or
+signature of another
 scheme is refused wherever it enters the chain, so `keys add --scheme` must name the chain's
 scheme; `create` and `create-validator` ask `status` for it and follow it.
+
+Under Falcon-512 signing is randomised: signing one transaction body twice gives two
+different signatures, both valid, and so two transactions with different hashes, of which
+the chain accepts one and refuses the other as a replay. ML-DSA-44 and secp256k1 give the
+same bytes each time. A script that builds a transaction again to send it again should keep
+the bytes it built the first time.
 
 ## 8. The JSON-RPC
 
@@ -468,7 +479,7 @@ mixes them with requests is answered for the requests alone. `GET /health` answe
 
 | method | parameters | result | costly |
 |---|---|---|---|
-| `status` | | chain id, protocol version, `signatureScheme` (`ml-dsa-44` or `secp256k1`), latest height, hash, time and app hash, `catchingUp`, `lowestHeight` kept, `joinedAt` (state sync; forgotten at a restart), peer count, this node's validator address, `memory` (`level`, `shedding`, and in bytes `heapUsed`, `heapLimit`, `heapTotal`, `arrayBuffers`, `external`, `rss`, `physical`, the memory the process may use at all, and, under a heap limit as `start` sets one, `heapOld`, the old generation's use, which is the figure the level is taken from, and `heapCeiling`, the limit with the young generation's reserve, which is what the arena is sized beside; and `database`, the object database's own figures: `arena` with its `slabs` and, in bytes, their `capacity`, the `used` bytes written into them and the `dead` ones among those; `arenaLimit`, the most bytes the slabs may take (`start --arena`, or what the node took from the machine's memory; `null` when unbounded, as under an application handed to the node), and `storedObjects`, how many objects have their bytes only in the store because of it; `objects`, `resident` while every decoded object is kept or `capped` under the guard's cap, with `hotObjects` and `hotLimit` for the decoded objects cached and the cap, `null` while unbounded; `historyBytes` for the past values the provable window keeps; `history`, `resident` while the whole window of past versions is kept in memory or `trimmed` while the guard has cut it, with `historyWindow`, how many past versions are kept in memory just now, and `lowestVersion`, the oldest height that can be proven, which trimming does not change because older heights are read from the store's history records; `indexTrees`, `resident`, `dropped` or `partial` (dropped for some types; `dropped` from the start unless `indexTrees` in `config.json` is `memory`), and `trees`, `resident` or `dropped`, for the secondary indices' B+ trees and the Merkle trees; `treeChunks` and `treeChunkLimit` for the dense tree chunks cached while the trees are dropped and how many may be (4,096); and `hotHits`, `hotMisses`, `chunkHits` and `chunkMisses`, the reads the decoded-object cache and the chunk cache answered and the reads that went to the arena or the store, from which the hit rates follow; `database` is `null` for an application other than the core one), `gc` (`available`; the collections V8 ran since start as `collections`, `minor`, `major`, `incremental`, their pauses as `totalMs`, `maxMs`, `lastMs`; the `scheduledMinor` and `scheduledMajor` ones the node asked for), `rpcVersion` | |
+| `status` | | chain id, protocol version, `signatureScheme` (`ml-dsa-44`, `secp256k1` or `falcon-512`), latest height, hash, time and app hash, `catchingUp`, `lowestHeight` kept, `joinedAt` (state sync; forgotten at a restart), peer count, this node's validator address, `memory` (`level`, `shedding`, and in bytes `heapUsed`, `heapLimit`, `heapTotal`, `arrayBuffers`, `external`, `rss`, `physical`, the memory the process may use at all, and, under a heap limit as `start` sets one, `heapOld`, the old generation's use, which is the figure the level is taken from, and `heapCeiling`, the limit with the young generation's reserve, which is what the arena is sized beside; and `database`, the object database's own figures: `arena` with its `slabs` and, in bytes, their `capacity`, the `used` bytes written into them and the `dead` ones among those; `arenaLimit`, the most bytes the slabs may take (`start --arena`, or what the node took from the machine's memory; `null` when unbounded, as under an application handed to the node), and `storedObjects`, how many objects have their bytes only in the store because of it; `objects`, `resident` while every decoded object is kept or `capped` under the guard's cap, with `hotObjects` and `hotLimit` for the decoded objects cached and the cap, `null` while unbounded; `historyBytes` for the past values the provable window keeps; `history`, `resident` while the whole window of past versions is kept in memory or `trimmed` while the guard has cut it, with `historyWindow`, how many past versions are kept in memory just now, and `lowestVersion`, the oldest height that can be proven, which trimming does not change because older heights are read from the store's history records; `indexTrees`, `resident`, `dropped` or `partial` (dropped for some types; `dropped` from the start unless `indexTrees` in `config.json` is `memory`), and `trees`, `resident` or `dropped`, for the secondary indices' B+ trees and the Merkle trees; `treeChunks` and `treeChunkLimit` for the dense tree chunks cached while the trees are dropped and how many may be (4,096); and `hotHits`, `hotMisses`, `chunkHits` and `chunkMisses`, the reads the decoded-object cache and the chunk cache answered and the reads that went to the arena or the store, from which the hit rates follow; `database` is `null` for an application other than the core one), `gc` (`available`; the collections V8 ran since start as `collections`, `minor`, `major`, `incremental`, their pauses as `totalMs`, `maxMs`, `lastMs`; the `scheduledMinor` and `scheduledMajor` ones the node asked for), `rpcVersion` | |
 | `genesis` | | the genesis document (without any application state file path) | |
 | `header` | `height?` | the header; below the lowest block, one the node keeps alone when it has it (section 9) | |
 | `block` | `height?` | header, transactions (hex), last commit, evidence, commit | yes |
@@ -719,7 +730,7 @@ node's answer, unproven.
 
 - **Disk.** A full block holds 4 MiB of transactions and evidence by default
   (`consensus.maxBlockBytes`, section 6), with its header and last commit beside them, a
-  transfer in it 2.5 KiB under ML-DSA-44 or 154 bytes under secp256k1; the state, with its index entries, chunks and nodes stored beside the
+  transfer in it 2.5 KiB under ML-DSA-44, 756 bytes under Falcon-512 or 154 bytes under secp256k1; the state, with its index entries, chunks and nodes stored beside the
   objects, is about the size of an ML-DSA-44 genesis (a gigabyte becomes 958 MiB of LMDB) and
   about four times a secp256k1 one (213 MiB for the 56 MB genesis of the same accounts); a
   snapshot adds the objects again while it is kept (506 MiB and 34 MiB). `retain.blocks` prunes
@@ -755,7 +766,7 @@ node's answer, unproven.
   2.1 KB of heap after a restart and 3.2 to 3.3 KB after building, of which, when an earlier
   build divided it, the decoded objects were 0.55 KB and the indices, the name tree and the
   Merkle trees the other 2.65 KB), so ten million accounts need 14 to 21 GB of heap under
-  either scheme to run with their Merkle trees in memory; with everything the guard can drop
+  either of those schemes to run with their Merkle trees in memory; with everything the guard can drop
   dropped the database ran on 57% of its resident heap (40 to 50% in an earlier build's run on
   a state with no history yet). On disk the same accounts are 5.2 KB and 1.2 KB each; they were
   3.3 KB and 190 bytes before the index entries, chunks and nodes were stored, which add about
@@ -983,7 +994,7 @@ node's answer, unproven.
   once the heap has grown by 256 MiB or a tenth of the limit since the last; the status line
   and `status` count every pause V8 takes, scheduled or not.
 - **CPU.** Signature verification is the only heavy work; the node uses a worker pool of all
-  cores but one. One core verifies about 1,100 ML-DSA-44 or 1,400 secp256k1 signatures a second.
+  cores but one. One core verifies about 1,100 ML-DSA-44 or 1,400 secp256k1 signatures a second, or about 2,000 Falcon-512 ones (0.49 ms each, measured on 2026-12-03 on an Apple M4 Pro).
 - **Monitoring.** The status log line, `GET /health`, and `status` (`catchingUp` is true when a
   peer is more than one block ahead). All three carry the memory guard's level (`memory`); the
   status line and `status` also count the garbage collection pauses since start with their
@@ -1022,11 +1033,11 @@ node's answer, unproven.
 | `operation 0 states a fee of X, the schedule requires Y` | the fee schedule changed after the transaction was built; rebuild it |
 | `missing active authority of ...` or `no required authority` | signed with a key that is not in the account's authorities |
 | `transaction expired` | built more than 60 seconds ago (or half of `maxTxExpirationMs`, when that is shorter), or the sender's clock is behind the chain's |
-| `key must be a secp256k1 key` (or `ml-dsa-44`) | an account key of the other scheme than the chain's, in a genesis account or an `accountCreate` or `accountUpdate`; `status` reports the chain's `signatureScheme`, and `keys add <name> --scheme <scheme>` makes a key of it |
-| `consensus key must be a secp256k1 key` (or `ml-dsa-44`); `genesis validator <operator>: consensus key must be a ... key` | a `validatorCreate`, a `validatorUpdate` or an application-genesis validator whose consensus key is of the other scheme; `create-validator` derives the key under the chain's scheme, so this comes from a hand-built transaction or genesis |
-| `signature of another scheme than the chain uses` | a transaction signed with a key of the other scheme (one added with the wrong `--scheme`); sign with a key of the chain's scheme |
-| `genesis validator key is not a secp256k1 key` (or `ml-dsa-44`) | the engine's `validators` list in `genesis.json` holds keys of another scheme than `signatureScheme` names |
-| `unknown signature scheme "x"; one of ml-dsa-44, secp256k1` | `signatureScheme` in `genesis.json`, or a `--scheme` flag, is not one of the two names |
+| `key must be a secp256k1 key` (or `ml-dsa-44`, or `falcon-512`) | an account key of another scheme than the chain's, in a genesis account or an `accountCreate` or `accountUpdate`; `status` reports the chain's `signatureScheme`, and `keys add <name> --scheme <scheme>` makes a key of it |
+| `consensus key must be a secp256k1 key` (or `ml-dsa-44`, or `falcon-512`); `genesis validator <operator>: consensus key must be a ... key` | a `validatorCreate`, a `validatorUpdate` or an application-genesis validator whose consensus key is of another scheme; `create-validator` derives the key under the chain's scheme, so this comes from a hand-built transaction or genesis |
+| `signature of another scheme than the chain uses` | a transaction signed with a key of another scheme (one added with the wrong `--scheme`); sign with a key of the chain's scheme |
+| `genesis validator key is not a secp256k1 key` (or `ml-dsa-44`, or `falcon-512`) | the engine's `validators` list in `genesis.json` holds keys of another scheme than `signatureScheme` names |
+| `unknown signature scheme "x"; one of ml-dsa-44, secp256k1, falcon-512` | `signatureScheme` in `genesis.json`, or a `--scheme` flag, is not one of the three names |
 | `genesis: consensus.maxBlockBytes must be a whole number from 65536 to 16777216` | `consensus.maxBlockBytes` in `genesis.json` is out of range, not a whole number, or written as a string; leave the field out for 4 MiB. `init` prints the same for a `--max-block-bytes` it refuses, and then writes nothing |
 | `N validators exceed the limit 2000` | a validator set of more than 2,000 members: the engine's `validators` list in `genesis.json` names too many, or an embedded application returned updates that make such a set, and the node halted rather than apply them. The core application cannot: its `maxValidators` is at most 1,000 |
 | `state sync: a validator key is not a secp256k1 key; this is not the chain genesis describes` | the peers serve a chain of another scheme than the local `genesis.json` names: the wrong genesis file, or seeds on another chain |

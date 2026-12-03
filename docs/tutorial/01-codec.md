@@ -374,4 +374,4 @@ Exercises:
 
 ## Where to next
 
-[Chapter 2](02-crypto.md) hashes and signs the bytes the writer produces: SHA-256, the two signature schemes with their tagged keys and domain-separated contexts, and the worker pool that keeps signature verification off the consensus thread.
+[Chapter 2](02-crypto.md) hashes and signs the bytes the writer produces: SHA-256, the three signature schemes with their tagged keys and domain-separated contexts, and the worker pool that keeps signature verification off the consensus thread.

@@ -18,8 +18,8 @@ Principle: as simple as possible, borrowing proven ideas from other chains.
   The proposer for round r is always derived from the height's base set with one
   increment-by-r call, never incrementally across rounds, because the rescale step is
   not path independent and nodes that skipped rounds would otherwise disagree.
-- **Validator keys:** ML-DSA-44 or secp256k1, one scheme per chain, named by genesis
-  (see §5). No aggregation exists for ML-DSA and none is used for ECDSA, so commits
+- **Validator keys:** ML-DSA-44, secp256k1 or Falcon-512, one scheme per chain, named by genesis
+  (see §5). No aggregation exists for ML-DSA or Falcon and none is used for ECDSA, so commits
   are linear in validator count.
 - **Timestamps:** proposer-based. Proposer sets block time, which must be after the
   previous block's; validators reject a fresh proposal whose time is outside a window
@@ -253,7 +253,7 @@ says afresh what the transaction pays. `initChain` returns `{ appHash, validator
   `verify-tx`, `light`) verify inline, on the main thread. A node given no verifier makes a pool of its
   own and closes it when it stops; several nodes in one process share one and pass
   it. Signing stays on the main thread: once per
-  consensus step, ~3 ms under ML-DSA-44 and a twelfth of that under secp256k1, and it
+  consensus step, ~3 ms under ML-DSA-44, half of that under Falcon-512 and a twelfth of it under secp256k1, and it
   keeps the persist-then-broadcast order of the double-sign guard trivial.
 - **A validator signs only once it is level:** from its start a node's validator signs
   nothing until block sync has heard a height from a peer and none it has heard is above
@@ -274,7 +274,7 @@ says afresh what the transaction pays. `initChain` returns `{ appHash, validator
 - **Codec:** hand-written binary encode/decode per message and per state object,
   Graphene raw-serializer style. Deterministic by construction. JSON is not used for
   anything that gets hashed or signed.
-- **Crypto:** @noble/post-quantum ML-DSA-44 or @noble/curves secp256k1 for every
+- **Crypto:** @noble/post-quantum ML-DSA-44 or Falcon-512, or @noble/curves secp256k1, for every
   signature, one scheme per chain (see §5). SHA-256 from Node built-in crypto for
   hashing. Grover halves SHA-256 preimage strength to 128 bits, which is sufficient.
 - **Transport abstraction:** one interface, two implementations.
@@ -418,7 +418,7 @@ says afresh what the transaction pays. `initChain` returns `{ appHash, validator
   the provable window, account history, snapshot manifests and chunks, height and
   app hash; section 6). Validator sets are
   stored by hash because they rarely change and are 1.3 KB per validator under
-  ML-DSA-44 (50 B under secp256k1); a header
+  ML-DSA-44 (914 B under Falcon-512, 50 B under secp256k1); a header
   names its set by hash, so the set that signed any past height is two lookups away,
   which is what evidence verification needs. They are also stored by height, with
   proposer priorities, for a node joining by state sync (section 9); that record is
@@ -679,22 +679,25 @@ provable window is what it would have been. The startup line `loaded application
 left out (`paged`), and `rebuildWhatFits` rebuilds the tiers later if room appears
 (`STATE-PAGING.md` section 9.1).
 
-## 5. Signatures: ML-DSA-44 or secp256k1, chosen by genesis
+## 5. Signatures: ML-DSA-44, secp256k1 or Falcon-512, chosen by genesis
 
-- **Two schemes, one per chain.** Genesis names the scheme in `signatureScheme`:
+- **Three schemes, one per chain.** Genesis names the scheme in `signatureScheme`:
   `"ml-dsa-44"` (FIPS 204, NIST level 2, post-quantum, via
   `@noble/post-quantum/ml-dsa.js`; the default when the field is absent, so every
-  earlier genesis keeps its meaning) or `"secp256k1"` (ECDSA over the Bitcoin curve
-  via `@noble/curves/secp256k1.js`). The one scheme serves validator votes and
+  earlier genesis keeps its meaning), `"secp256k1"` (ECDSA over the Bitcoin curve
+  via `@noble/curves/secp256k1.js`) or `"falcon-512"` (Falcon as submitted to NIST
+  round 3, level 1, post-quantum, in its padded form, via
+  `@noble/post-quantum/falcon.js`, `falcon512padded`). The one scheme serves validator votes and
   proposals, transactions and p2p node identity, and cannot change after genesis.
 - **Tagged keys and signatures.** Every public key, secret key and signature carries a
-  one-byte scheme tag in front of its raw bytes (1 = ML-DSA-44, 2 = secp256k1), so a
+  one-byte scheme tag in front of its raw bytes (1 = ML-DSA-44, 2 = secp256k1, 3 = Falcon-512), so a
   decoder knows how many bytes follow (`decodePublicKey`, `decodeSignature`; an
   unknown tag is a codec error) and a verifier knows which scheme to run. `verify` is
   false when the tags of the key and the signature differ or are unknown.
 - **Sizes, tag included:** ML-DSA-44 public key 1313 B, secret key 2561 B, signature
   2421 B; secp256k1 public key 34 B (33 compressed), secret key 33 B, signature 65 B
-  (64 compact). Seeds are 32 bytes under both; a secp256k1 seed is the secret key
+  (64 compact); Falcon-512 public key 898 B, secret key 1282 B, signature 667 B. Seeds
+  are 32 bytes under every scheme; a secp256k1 seed is the secret key
   itself, and `generateSeed` skips the few values that are not valid keys.
 - **The secp256k1 construction:** ECDSA with RFC 6979 deterministic nonces over the
   digest `sha256(len(context) || context || msg)`, so the context is bound in ahead
@@ -702,7 +705,30 @@ left out (`paged`), and `rebuildWhatFits` rebuilds the tiers later if room appea
   so the high-S twin of a valid signature is refused and a signed object has one
   encoding. ML-DSA-44 is unchanged: deterministic (`extraEntropy: false`), the
   context taken natively.
-- **Where the other scheme is refused:** genesis validators (`genesis validator key is
+- **The Falcon-512 construction:**
+  - *What it is.* Falcon as its authors submitted it to NIST's third round, not
+    FN-DSA: FIPS 206 is not final and is expected to be incompatible with the
+    submission. The chain is prerelease, so when FN-DSA is final the scheme is changed
+    in place, with no second tag and no support for chains begun on today's.
+  - *One length.* The padded form makes every signature 666 bytes, where a Falcon
+    signature otherwise varies in length, so the codec reads it by the tag as it reads
+    the others.
+  - *Context.* Falcon takes no context parameter. The chain signs
+    `len(context) || context || msg` (`falconMessage`), the bytes secp256k1 hashes.
+  - *Seed.* Falcon's key generation wants 48 bytes and the chain keeps 32 for every
+    scheme: it uses the first 48 bytes of
+    `sha512("crosschain/falcon-512/seed" || seed)`.
+  - *Key generation is slow,* about 60 ms, so `keyPairFromSeed` remembers the last 256
+    Falcon keys by seed (`madeKeys`) and hands out copies. The other schemes are made
+    each time.
+  - *Public keys are checked.* `isPublicKey` accepts one only with the header byte
+    `0x09` and each of its 512 14-bit numbers below q = 12289; anything else no
+    signature verifies against.
+  - *Arithmetic.* Verification uses whole numbers only, so every node reaches the same
+    answer. Signing uses floating point and takes a time that depends on the key (the
+    library does not claim constant time); see the limitations in section 10.
+  - *Signing is randomised;* see "Deterministic signing" below.
+- **Where another scheme is refused:** genesis validators (`genesis validator key is
   not a <scheme> key`) and genesis accounts, validator-set updates (`nextState` halts
   rather than sign with an update that carries one; both applications refuse such a
   key earlier, in checkTx and again in the block), account authorities in accountCreate and accountUpdate (`key
@@ -720,25 +746,41 @@ left out (`paged`), and `rebuildWhatFits` rebuilds the tiers later if room appea
   node derives its node key and its validator key with the genesis scheme, and
   `status` reports it as `signatureScheme`.
 - **Speed:** measured by `bench/crypto.bench.ts` (`docs/benchmarks.md` section 4.1).
-  Verification in pure JavaScript is close between the schemes, 0.9 ms for ML-DSA-44
+  Verification in pure JavaScript is close between the first two schemes, 0.9 ms for ML-DSA-44
   and 0.7 ms for secp256k1 on one thread, so verification goes through the worker
   pool under either. Signing is not close, 2.85 ms against 0.23 ms, nor are sizes.
+  Falcon-512, measured on 2026-12-03 (Apple M4 Pro, node v24.13, a 256-byte message;
+  that day ML-DSA-44 read 0.85 ms to make a key, 8.0 ms to sign, 0.83 ms to verify and
+  30.9 ms for 256 signatures on 11 threads, secp256k1 0.20, 0.22, 0.73 and 28.2):
+  63 ms to make a key from a seed, 1.47 ms to sign, 0.49 ms to verify on one thread,
+  14.9 ms for 256 signatures on 11 worker threads. It goes through the pool like the
+  others.
 - **API:**
   ```ts
   const keys = keyPairFromSeed(seed32, scheme)           // tagged publicKey and secretKey
   const sig  = sign(msg, keys.secretKey, context)        // the scheme the secret key is tagged with
   const ok   = verify(sig, msg, keys.publicKey, context) // false across schemes or for an unknown tag
   ```
-- **Deterministic signing:** a given signer produces the same signature for the same
-  body every time, under either scheme. It does not make a transaction unique:
+- **Deterministic signing, except under Falcon-512:** under ML-DSA-44 and secp256k1 a
+  given signer produces the same signature for the same
+  body every time. It does not make a transaction unique:
   ML-DSA verification accepts hedged (randomised) signatures too, an ECDSA signer may
   choose another nonce, a body may be signed by any subset of keys that satisfies its
   authorities, and the signatures may come in any order, so a body has several valid
   signed encodings. Identity is the body hash (section 7); every valid encoding is the
-  same transaction to replay protection.
+  same transaction to replay protection. Falcon-512 signing is randomised and cannot
+  be otherwise: the scheme requires a fresh nonce for every signature, so one message
+  signed twice gives two different signatures, both valid. Nothing relied on equal
+  bytes. Votes and proposal heads are compared by content (`sameVoteContent`,
+  `sameHead`); the signing guard (`src/consensus/privval.ts`) returns the stored
+  signature when asked to sign byte-identical content again; transaction ids cover the
+  body and not the signatures; and the verify cache below keeps every verified variant
+  up to its bound. A transaction's hash (`txHash`, over its bytes) does differ between
+  two signings of one body, as it already could under ML-DSA-44 with a hedged signer.
 - **Domain separation via context:** `"<chainId>/vote"`, `"<chainId>/proposal"`,
   `"<chainId>/tx"`, `"<chainId>/p2p"`. A signature for one purpose can never verify as
-  another. Context max is 255 bytes; ML-DSA takes it natively and ECDSA hashes it in.
+  another. Context max is 255 bytes; ML-DSA takes it natively, ECDSA hashes it in and
+  Falcon signs it ahead of the message.
 - **Key storage:** persist the 32-byte seed only, with the scheme beside it in the
   keystore. Derive the keypair at startup.
 - **Addresses:** SHA-256 of the tagged public key, so one seed gives a different
@@ -757,15 +799,16 @@ left out (`paged`), and `rebuildWhatFits` rebuilds the tiers later if room appea
   oldest.
 - **Consequences accepted:**
   - a simple transfer tx is 2,510 bytes under ML-DSA-44, nearly all of it the one
-    signature, and 154 bytes under secp256k1.
+    signature, 756 bytes under Falcon-512 and 154 bytes under secp256k1.
   - a block commit is `48 + N + S × signatureSize` bytes for N validator slots and S
     present signatures (height, round, block hash, a count, one presence byte per
-    slot), the signature 2421 or 65 bytes with its tag. 100 validators all signing
-    ≈ 242 KB per block under ML-DSA-44 and 6.6 KB under secp256k1. Light clients
+    slot), the signature 2421, 667 or 65 bytes with its tag. 100 validators all signing
+    ≈ 242 KB per block under ML-DSA-44, 67 KB under Falcon-512 and 6.6 KB under secp256k1. Light clients
     download full commits. Keep the validator set modest under ML-DSA-44.
   - ML-DSA keys dominate state: an account's two keys are 2,626 bytes and a validator
     set 1.3 KB per member, which `docs/benchmarks.md` measures as the bulk of a large
-    genesis; secp256k1 removes that (68 and 50 bytes).
+    genesis; secp256k1 removes that (68 and 50 bytes) and Falcon-512 takes a third off
+    it (1,796 and 914 bytes).
 
 ## 6. Application state: an object database with a Merkle root
 
@@ -1303,11 +1346,12 @@ the set of H only as header H commits to it with the set of H+1; a peer whose se
 the right members and powers and other priorities is charged and the next one asked (one
 whose set does not hash to the header's set hash is passed over without a charge).
 
-## 10. Implementation status (2026-11-22)
+## 10. Implementation status (2026-12-03)
 
-Everything above is implemented in TypeScript under `src/`. 344 tests in 33 files
-pass, and the whole suite passes under either signature scheme
-(`CHAIN_SCHEME=secp256k1 npm test`; one ML-DSA-only case is skipped there) and with
+Everything above is implemented in TypeScript under `src/`. 346 tests in 33 files
+pass, and the whole suite passes under each of the three signature schemes
+(`CHAIN_SCHEME=secp256k1 npm test`, where the one case that needs a second signature
+over a body is skipped, and `CHAIN_SCHEME=falcon-512 npm test`) and with
 either tier of state paging dropped from the start (`INDEX_TREES=0`, `TREES=0`, or
 both: every lookup, scan, root and proof through the store). The engine tests run on
 the key-value test app; the database and the application have their own suites.
@@ -1317,7 +1361,7 @@ suite is for:
 | suite (`test/*.test.ts`) | what it covers |
 |---|---|
 | `units` | codec, keys and the verifier pool, proposer selection and validator set updates, the private validator's guard, the mempool |
-| `schemes` | keys, signatures and the keystore under each scheme, cross-scheme refusals, a four-validator chain on secp256k1 |
+| `schemes` | keys, signatures and the keystore under each scheme, cross-scheme refusals, the Falcon-512 key check, padded signature and memory of made keys, a four-validator chain on secp256k1 and one on Falcon-512 |
 | `network` | the peer layer: handshake, status and addresses, refused and simultaneous connections, a silent peer, on the in-memory transport and over real sockets |
 | `consensus`, `engine`, `recovery` | a network deciding blocks with validators down, partitioned, added and removed; a late precommit folded into the stored commit, evidence age, the protocol version; a validator restarted from disk, which still holds what the proposers of the last heights signed, and double-sign evidence built, carried in a block and handed to the application |
 | `amnesia` | the round a prevote signs, the lock kept through a restart, a forgotten lock proven and punished, a prevote that names a majority counted only once that majority is held |
@@ -1341,7 +1385,7 @@ window in memory cut to two versions from then on and without reaching `pressure
 | module | what it is |
 |---|---|
 | `src/codec/` | deterministic binary writer and reader |
-| `src/crypto/` | sha256, tagged keys and signing under ML-DSA-44 or secp256k1, verification worker pool |
+| `src/crypto/` | sha256, tagged keys and signing under ML-DSA-44, secp256k1 or Falcon-512, verification worker pool |
 | `src/types/` | validator set and proposer selection, votes, evidence, blocks, proposals, genesis, chain state |
 | `src/consensus/` | the Tendermint state machine, vote sets with the counting of prevotes that name a majority, the heights kept for evidence and their store, evidence pool, private validator with double-sign guard and durable lock, block validation |
 | `src/mempool.ts` | FIFO pool bounded by count and by bytes, with checkTx admission, post-commit recheck and eviction, as the limits are lowered, of what they have no room for, lowest fee for each byte first |
@@ -1396,6 +1440,17 @@ Known simplifications, all deliberate and all revisitable:
   during that height or by a peer it meets within the 16 heights after, which hands over
   what it kept of them; not for a height it is not in and has not kept, and not while
   both are held for a height that has not started.
+- `falcon-512` is Falcon as submitted to NIST round 3, not FN-DSA. FIPS 206 is not final
+  and is expected to be incompatible; when it is final the scheme is changed in place
+  (the chain is prerelease), and a chain begun on today's scheme is not carried over.
+  Its parameter set is NIST level 1, where ML-DSA-44 is level 2.
+- Falcon-512 signing uses floating point, and its timing depends on the key: the library
+  does not claim constant time. A validator signs on a machine whose response times
+  peers can observe. Verification is whole-number arithmetic only, so nodes agree on
+  every signature whatever machine they run on.
+- Falcon-512 signing is randomised, so a body signed twice has two transaction hashes
+  (section 5). Its key generation takes about 60 ms; `keyPairFromSeed` keeps the last
+  256 Falcon key pairs it made, secret keys included, in memory for the life of the process.
 - A validator restarted without its sign-state record may sign again where it signed before,
   and is reported for it. A node holds its validator back from its start until it is level
   with the peers it has heard (or, hearing none, for the propose timeout), which keeps it

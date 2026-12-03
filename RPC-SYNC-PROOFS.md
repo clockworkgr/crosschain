@@ -266,8 +266,8 @@ mempool's lowered limit being its throttle then.
 
 - bytes: lowercase hex, no prefix; hashes, addresses, public keys, signatures. A public
   key or signature is hex of its tagged bytes, the first byte naming the scheme
-  (DESIGN.md section 5): 1313 or 34 bytes for a key, 2421 or 65 for a signature,
-  under ML-DSA-44 or secp256k1. The binary encodings the RPC passes through as hex
+  (DESIGN.md section 5): 1313, 34 or 898 bytes for a key, 2421, 65 or 667 for a signature,
+  under ML-DSA-44, secp256k1 or Falcon-512. The binary encodings the RPC passes through as hex
   (a commit's signatures, a validator set's keys, an authority's keys, a transaction's
   signatures; likewise a vote, a proposal, the p2p hello and the handshake signatures)
   read the tag and then that scheme's size, in place of the fixed size they read before.
@@ -290,7 +290,7 @@ mempool's lowered limit being its throttle then.
 
 | method | parameters | returns |
 |---|---|---|
-| status | | chain id, protocol version, `signatureScheme` (`ml-dsa-44` or `secp256k1`), latest height, hash and time, app hash, catching-up flag, lowest retained height, the height joined at by state sync (or null), peer count, validator address if any, `memory` (the guard's `level`, whether the node is `shedding`, and in bytes `heapUsed`, `heapLimit`, `heapTotal`, `arrayBuffers`, `external`, `rss` and, under a heap limit, `heapOld`, the old generation's use, from which the level is taken; and `database`, the object database's own figures as `ObjectDatabase.memory()` gives them, or null for an application other than the core one), `gc` (`available`, that is whether collections can be scheduled; the collections V8 ran since start as `collections`, `minor`, `major`, `incremental` with their pauses `totalMs`, `maxMs`, `lastMs`; and the `scheduledMinor` and `scheduledMajor` ones the node asked for), `rpcVersion` 1 |
+| status | | chain id, protocol version, `signatureScheme` (`ml-dsa-44`, `secp256k1` or `falcon-512`), latest height, hash and time, app hash, catching-up flag, lowest retained height, the height joined at by state sync (or null), peer count, validator address if any, `memory` (the guard's `level`, whether the node is `shedding`, and in bytes `heapUsed`, `heapLimit`, `heapTotal`, `arrayBuffers`, `external`, `rss` and, under a heap limit, `heapOld`, the old generation's use, from which the level is taken; and `database`, the object database's own figures as `ObjectDatabase.memory()` gives them, or null for an application other than the core one), `gc` (`available`, that is whether collections can be scheduled; the collections V8 ran since start as `collections`, `minor`, `major`, `incremental` with their pauses `totalMs`, `maxMs`, `lastMs`; and the `scheduledMinor` and `scheduledMajor` ones the node asked for), `rpcVersion` 1 |
 | genesis | | the genesis document, `signatureScheme` included when the file names one (absent means `ml-dsa-44`), without `appStateFile`: an application genesis kept in a file is not served |
 | header | height? | header; below the lowest retained block, a header the node keeps alone (section 4.2), where `block` and `commit` answer `-32001` |
 | block | height? | header, transactions (hex), lastCommit, evidence, and the block's own commit |
@@ -449,7 +449,7 @@ the anchor.
 `keystore.json`: `{ version: 2, kdf: { name: 'scrypt', N: 32768, r: 8, p: 1, salt },
 keys: { [name]: { address, publicKey, scheme, iv, ciphertext, tag } } }`. One key is
 derived from the passphrase and the salt; every seed is sealed with AES-256-GCM under
-it with its own IV. `scheme` is `ml-dsa-44` or `secp256k1`, the scheme the seed's key
+it with its own IV. `scheme` is `ml-dsa-44`, `secp256k1` or `falcon-512`, the scheme the seed's key
 pair is derived under. A version 2 file names the scheme of every key, and a key in
 it with no `scheme` is damaged (`key <name> names no scheme; the keystore entry is
 damaged`). A version 1 file, written before, may hold keys sealed before the field
@@ -464,7 +464,7 @@ list` (name, scheme, address), `keys import <name> <seed hex> [--scheme <name>]`
 `keys export <name>`, `keys remove <name>` (prints `removed <name> <address>`; the
 seed goes with the entry, and a name that is not there is refused with `no key named
 <name>`); `--scheme` is ML-DSA-44 when absent, and a chain refuses a key
-of the other scheme. `init [--scheme <name>]` writes the faucet and operator keys, of
+of another scheme than its own. `init [--scheme <name>]` writes the faucet and operator keys, of
 the chain's scheme, into the testnet's keystore and prints the passphrase it chose.
 
 Every write (`create`, `add`, `remove`) takes a lock file `<keystore>.lock` beside the
@@ -662,7 +662,7 @@ its catch-up proposals, proposal heads and votes.
 The two halves of a proof of two proposals reach one node without the pool. A node
 sends a proposal on whole only when it is valid and its round takes it; of any other
 whose signature verified it sends the head (`proposalHead`, code 22: height, round,
-proof-of-lock round, block hash and signature, 2,474 bytes under ML-DSA-44 and 118
+proof-of-lock round, block hash and signature, 2,474 bytes under ML-DSA-44, 720 under Falcon-512 and 118
 under secp256k1) to every peer but the sender, if that is the first thing it holds
 for the round, and it sends one on in the same way when a head is the first it hears
 of a round. A head is verified only for a round of the current height within 1,000 of
@@ -762,7 +762,7 @@ node `{ versions: 10000, snapshots: 2 }`, archive: no `blocks` and as many
 | parameter | default |
 |---|---|
 | protocol version | 1 |
-| signature scheme | `ml-dsa-44` when genesis names none; `secp256k1` the other choice |
+| signature scheme | `ml-dsa-44` when genesis names none; `secp256k1` and `falcon-512` the other choices |
 | rpc bind | 127.0.0.1, p2p port + 1 |
 | rpc body limit | 1 MiB |
 | rpc rate | 50/s per address, burst 100, costly calls 5 |
@@ -880,14 +880,18 @@ most so that the largest transaction admitted still fits, a block bounded by its
 transactions and evidence and a validator set by what a frame holds,
 and a block with more than 16 pieces of evidence refused.
 
-Schemes (`test/schemes.test.ts`, five cases): signing, verifying, tagging and codec
-round trips under each scheme, cross-scheme refusal and unknown tags; the high-S twin
+Schemes (`test/schemes.test.ts`, seven cases): signing, verifying, tagging and codec
+round trips under each scheme, deterministic signing under ML-DSA-44 and secp256k1 and
+randomised under Falcon-512, cross-scheme refusal and unknown tags; a Falcon-512 key
+taken only with its header byte and every number below q, its signature only whole and
+always 667 bytes, and its key pair the same whether made or remembered; the high-S twin
 of a secp256k1 signature refused; the keystore keeping each key's scheme, reading
 a version 1 file as ML-DSA-44 and writing it as version 2; genesis refusing validator keys of the wrong scheme under
-each default; and a four-validator chain on secp256k1 end to end: 65-byte commit
-signatures, `status.signatureScheme`, an account created with a secp256k1 key, and
+each default; and a four-validator chain end to end, once on secp256k1 and once on
+Falcon-512: commit signatures of 65 or 667 bytes, `status.signatureScheme`, an account
+created with a key of the chain's scheme, and
 refusals of an ML-DSA authority key, an ML-DSA consensus key and an ML-DSA signature
-under a secp256k1 address. The whole suite runs under either scheme with
+under an address of the chain's scheme. The whole suite runs under any of the three schemes with
 `CHAIN_SCHEME`.
 
 Account history (`test/history.test.ts`, four cases): blocks of entries over several

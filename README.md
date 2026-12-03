@@ -4,7 +4,7 @@ A proof-of-stake blockchain built from first principles as a learning tool: Tend
 consensus with instant finality, a Cosmos-style split between consensus and
 application, Graphene-style peer networking, an object database with a Merkle root that
 pages its state to LMDB under memory pressure, and one signature scheme per chain, chosen
-by genesis: post-quantum ML-DSA-44 or secp256k1. Written in TypeScript so that every
+by genesis: post-quantum ML-DSA-44 or Falcon-512, or secp256k1. Written in TypeScript so that every
 mechanism is readable in one sitting.
 
 `DESIGN.md` records every design decision and why it was made; `STAKING.md`,
@@ -19,7 +19,7 @@ Requires Node 24 (it runs TypeScript directly; there is no build step).
 
 ```sh
 npm install
-npm test                      # 344 tests, about two minutes; CHAIN_SCHEME=secp256k1 runs them on secp256k1 keys, INDEX_TREES=0 or TREES=0 with the database's index or Merkle trees dropped
+npm test                      # 346 tests, about two minutes; CHAIN_SCHEME=secp256k1 or CHAIN_SCHEME=falcon-512 runs them on that scheme's keys, INDEX_TREES=0 or TREES=0 with the database's index or Merkle trees dropped
 node scripts/localnet.ts 4 30 # 4 validators in one process for 30 seconds, driving the app from a faucet, RPC on :26657
 ```
 
@@ -27,7 +27,7 @@ A real testnet over TCP, one terminal per node:
 
 ```sh
 export CHAIN_PASSPHRASE=testnet               # the keystore passphrase init prints
-node src/cli.ts init ./testnet 4              # genesis, keystore, 4 node directories (p2p 26656, 26658, ...; RPC one port up); --scheme secp256k1 for that scheme, --max-block-bytes <n> for a block size other than 4 MiB
+node src/cli.ts init ./testnet 4              # genesis, keystore, 4 node directories (p2p 26656, 26658, ...; RPC one port up); --scheme secp256k1 or --scheme falcon-512 for that scheme (ML-DSA-44 otherwise), --max-block-bytes <n> for a block size other than 4 MiB
 node src/cli.ts start ./testnet/node0         # repeat for node1..node3; --heap <MiB> sets the heap limit (three quarters of memory otherwise), --arena <MiB> bounds the encoded objects kept in memory
 node src/cli.ts show ./testnet/node1          # status, validators and accounts over the node's RPC
 node src/cli.ts create ./testnet/node0 alice  # the faucet registers alice; her key goes into the keystore
@@ -94,7 +94,9 @@ signing aside, which varies as the row says (docs/benchmarks.md sections 4.5 and
 | ML-DSA-44 sign | 2.85 ms (a rejection loop; earlier runs read between 2 and 9 ms) |
 | secp256k1 verify | 1,400/s on one thread, 9,200/s on the worker pool |
 | secp256k1 sign | 0.23 ms |
-| signed transfer | 2,510 bytes under ML-DSA-44, 154 under secp256k1; a full block holds 1,667 ML-DSA-44 transfers, the codec's figure exactly (the 4 MiB limit is on the transactions and the evidence, less the 1 KiB the builder leaves), and encodes to 4.01 MiB with its header and commit |
+| Falcon-512 verify | 0.49 ms on one thread; 256 signatures in 14.9 ms on the worker pool (measured 2026-12-03 on the same machine, node v24.13) |
+| Falcon-512 sign | 1.47 ms, and 63 ms to make a key from its seed (the same run) |
+| signed transfer | 2,510 bytes under ML-DSA-44, 756 under Falcon-512, 154 under secp256k1; a full block holds 1,667 ML-DSA-44 transfers, the codec's figure exactly (the 4 MiB limit is on the transactions and the evidence, less the 1 KiB the builder leaves), and encodes to 4.01 MiB with its header and commit |
 | checkTx (admission to the mempool) | 5,800 transfers/s through the pool |
 | finalizeBlock, signatures verified at admission | 25,000 transfers/s; 1,500 transfers (about 3.6 MiB with a block shell) in 64 ms |
 | finalizeBlock, cold (block sync, or a node that missed the gossip) | 5,800 transfers/s |
@@ -107,8 +109,9 @@ signing aside, which varies as the row says (docs/benchmarks.md sections 4.5 and
 
 Signatures set every limit. A signed transfer is 2,510 bytes under ML-DSA-44: a 41-byte
 operation, 48 bytes of framing and signer address, and a 2,421-byte signature with its
-scheme tag; under secp256k1 the signature is 65 bytes and the transfer 154. Verifying
-one costs 0.7 to 0.9 ms of CPU under either scheme. A node verifies a signature once,
+scheme tag; under Falcon-512 the signature is 667 bytes and the transfer 756, under
+secp256k1 65 and 154. Verifying
+one costs 0.5 to 0.9 ms of CPU, whichever the scheme. A node verifies a signature once,
 at admission or in the block, and
 reuses the result while its cache entry lasts (the cache holds 20,000 transaction
 bodies); a signer whose key an earlier transaction of the same block introduces is
@@ -199,7 +202,7 @@ Each file opens with a comment explaining what it does and why. A good path thro
 the code, from the bottom up:
 
 1. `src/codec/writer.ts`: one byte representation for everything that is hashed or signed.
-2. `src/crypto/keys.ts`: ML-DSA-44 and secp256k1 behind one tagged key and signature format, one scheme per chain, with context strings for domain separation.
+2. `src/crypto/keys.ts`: ML-DSA-44, secp256k1 and Falcon-512 behind one tagged key and signature format, one scheme per chain, with context strings for domain separation.
 3. `src/types/validator.ts`: the validator set and Tendermint's proposer selection.
 4. `src/types/block.ts`, `src/types/vote.ts`: what a block, a commit and a vote are.
 5. `src/consensus/privval.ts`: the double-sign guard. Short, and the most important safety property in the node.

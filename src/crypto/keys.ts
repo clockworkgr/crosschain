@@ -1,5 +1,5 @@
 /**
- * Signatures: two schemes, one per chain.
+ * Signatures: three schemes, one per chain.
  *
  *   ML-DSA-44   FIPS 204, NIST level 2, post-quantum. Public key 1312 B,
  *               signature 2420 B, about a millisecond to verify in pure
@@ -9,15 +9,26 @@
  *               signatures only (a high-S twin of a valid signature is
  *               refused, so no one but the signer can make a second one).
  *               Public key 33 B compressed, signature 64 B compact.
+ *   Falcon-512  the lattice scheme of the NIST round 3 submission, level 1,
+ *               post-quantum, in its padded form: public key 897 B,
+ *               signature 666 B always, about half a millisecond to verify
+ *               and sixty to make a key. FN-DSA (FIPS 206) is to be the
+ *               standard made from it and is not final; what it changes,
+ *               this scheme will follow.
+ *               Signing is randomised: one message signed twice gives two
+ *               signatures, both valid. It draws on floating point and takes
+ *               a time that depends on the key; verifying is whole numbers
+ *               only, so every node reaches the same answer.
  *
  * Genesis names the chain's scheme. Every public key, secret key and signature
  * carries a one-byte scheme tag in front of its raw bytes, so a decoder knows
  * the size that follows and a verifier knows which scheme to run; the chain
- * refuses the other scheme wherever a key or a signature enters it (genesis,
+ * refuses the other schemes wherever a key or a signature enters it (genesis,
  * validator sets and their updates, account authorities, transactions). One
  * scheme serves validator votes and proposals, transactions and p2p identity.
  */
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { falcon512padded } from '@noble/post-quantum/falcon.js';
 import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { CodecError, type Reader } from '../codec/reader.ts';
@@ -26,10 +37,10 @@ import { sha256, toHex } from './hash.ts';
 export const SEED_SIZE = 32;
 export const ADDRESS_SIZE = 32;
 
-export const Scheme = { mlDsa44: 1, secp256k1: 2 } as const;
+export const Scheme = { mlDsa44: 1, secp256k1: 2, falcon512: 3 } as const;
 export type SchemeTag = (typeof Scheme)[keyof typeof Scheme];
-export type SchemeName = 'ml-dsa-44' | 'secp256k1';
-export const SCHEME_NAMES: readonly SchemeName[] = ['ml-dsa-44', 'secp256k1'];
+export type SchemeName = 'ml-dsa-44' | 'secp256k1' | 'falcon-512';
+export const SCHEME_NAMES: readonly SchemeName[] = ['ml-dsa-44', 'secp256k1', 'falcon-512'];
 
 interface SchemeImpl {
   readonly tag: SchemeTag;
@@ -85,7 +96,50 @@ const secp: SchemeImpl = {
   verify: (sig, msg, publicKey, context) => secp256k1.verify(sig, secpDigest(context, msg), publicKey, { prehash: false, lowS: true }),
 };
 
-const SCHEMES: Record<SchemeTag, SchemeImpl> = { [Scheme.mlDsa44]: mlDsa44, [Scheme.secp256k1]: secp };
+const FALCON_Q = 12289;
+const FALCON_SEED_DOMAIN = new TextEncoder().encode('crosschain/falcon-512/seed');
+
+/** Falcon takes no context: it is signed over, length first, ahead of the message. */
+function falconMessage(context: Uint8Array, msg: Uint8Array): Uint8Array {
+  const out = new Uint8Array(1 + context.length + msg.length);
+  out[0] = context.length;
+  out.set(context, 1);
+  out.set(msg, 1 + context.length);
+  return out;
+}
+
+const falcon: SchemeImpl = {
+  tag: Scheme.falcon512,
+  name: 'falcon-512',
+  publicKeySize: 897,
+  secretKeySize: 1281,
+  signatureSize: 666,
+  validSeed: () => true,
+  // A header byte naming the degree, then 512 numbers of 14 bits each, every one below q. Anything else no
+  // signature verifies against.
+  validPublicKey: (raw) => {
+    if (raw[0] !== 0x09) return false;
+    let acc = 0;
+    let bits = 0;
+    for (let i = 1; i < raw.length; i++) {
+      acc = (acc << 8) | raw[i]!;
+      bits += 8;
+      if (bits >= 14) {
+        bits -= 14;
+        if ((acc >>> bits) >= FALCON_Q) return false;
+        acc &= (1 << bits) - 1;
+      }
+    }
+    return true;
+  },
+  // The scheme's key generation wants 48 bytes; the chain keeps 32 for every scheme, and stretches them here.
+  keygen: (seed) => falcon512padded.keygen(new Uint8Array(createHash('sha512').update(FALCON_SEED_DOMAIN).update(seed).digest().subarray(0, 48))),
+  // Fresh randomness for every signature, as the scheme requires: a nonce used for two messages gives the key away.
+  sign: (msg, secretKey, context) => falcon512padded.sign(falconMessage(context, msg), secretKey),
+  verify: (sig, msg, publicKey, context) => falcon512padded.verify(sig, falconMessage(context, msg), publicKey),
+};
+
+const SCHEMES: Record<SchemeTag, SchemeImpl> = { [Scheme.mlDsa44]: mlDsa44, [Scheme.secp256k1]: secp, [Scheme.falcon512]: falcon };
 
 function impl(tag: number): SchemeImpl {
   const s = SCHEMES[tag as SchemeTag];
@@ -114,7 +168,7 @@ export function setDefaultScheme(tag: SchemeTag): void {
 
 /**
  * Take the default scheme from CHAIN_SCHEME, so the test suite, the benchmarks and the local network can run under
- * either scheme. Only those entry points call it: a node follows its genesis, and a stray or mistyped CHAIN_SCHEME in
+ * any scheme. Only those entry points call it: a node follows its genesis, and a stray or mistyped CHAIN_SCHEME in
  * its environment must not stop it from starting.
  */
 export function useSchemeFromEnvironment(): void {
@@ -148,14 +202,15 @@ const validKeys = new Set<string>();
 const VALID_KEYS_MAX = 8192;
 
 /**
- * A known tag followed by exactly that scheme's key, and a key the scheme accepts (a point on the curve, for
- * secp256k1): what every place a key enters the chain checks, genesis, account authorities, validator sets and their
+ * A known tag followed by exactly that scheme's key, and a key the scheme accepts (a point on the curve for
+ * secp256k1, numbers in range for Falcon): what every place a key enters the chain checks, genesis, account authorities, validator sets and their
  * updates, and the p2p handshake.
  */
 export function isPublicKey(bytes: Uint8Array): boolean {
   const s = schemeOf(bytes);
   if (s === null || bytes.length !== publicKeySize(s)) return false;
   if (s === Scheme.mlDsa44) return true; // nothing to check, and a key too large to be worth remembering
+  if (s === Scheme.falcon512) return impl(s).validPublicKey(bytes.subarray(1)); // large as well, and quick to check
   const hex = toHex(bytes);
   if (validKeys.has(hex)) return true;
   if (!impl(s).validPublicKey(bytes.subarray(1))) return false;
@@ -214,13 +269,32 @@ export function generateSeed(scheme: SchemeTag = DEFAULT_SCHEME): Uint8Array {
   }
 }
 
+/**
+ * Falcon keys made lately, by seed. Making one takes some sixty milliseconds (a search for short polynomials that
+ * starts over until it finds a pair), and a wallet, a node and the command line each make the key of a seed they
+ * hold more than once. The other schemes take a fraction of a millisecond and are made each time.
+ */
+const madeKeys = new Map<string, KeyPair>();
+const MADE_KEYS_MAX = 256;
+
 /** Key generation is deterministic from the seed, so only the seed is ever stored. */
 export function keyPairFromSeed(seed: Uint8Array, scheme: SchemeTag = DEFAULT_SCHEME): KeyPair {
   if (seed.length !== SEED_SIZE) throw new Error(`seed must be ${SEED_SIZE} bytes`);
   const s = impl(scheme);
+  const remembered = s.tag === Scheme.falcon512 ? toHex(seed) : null;
+  if (remembered !== null) {
+    const made = madeKeys.get(remembered);
+    // A copy of each array: what a caller does to its key does not reach the next one's.
+    if (made) return { scheme: made.scheme, seed, publicKey: made.publicKey.slice(), secretKey: made.secretKey.slice(), address: made.address.slice() };
+  }
   const { publicKey, secretKey } = s.keygen(seed);
   const pk = tagged(s.tag, publicKey);
-  return { scheme: s.tag, seed, publicKey: pk, secretKey: tagged(s.tag, secretKey), address: addressOf(pk) };
+  const pair: KeyPair = { scheme: s.tag, seed, publicKey: pk, secretKey: tagged(s.tag, secretKey), address: addressOf(pk) };
+  if (remembered !== null) {
+    if (madeKeys.size >= MADE_KEYS_MAX) madeKeys.delete(madeKeys.keys().next().value!);
+    madeKeys.set(remembered, { ...pair, seed: seed.slice(), publicKey: pk.slice(), secretKey: pair.secretKey.slice(), address: pair.address.slice() });
+  }
+  return pair;
 }
 
 export function addressOf(publicKey: Uint8Array): Uint8Array {
@@ -231,7 +305,8 @@ export type SignPurpose = 'vote' | 'proposal' | 'tx' | 'p2p';
 
 /**
  * A context string (max 255 bytes) bound into every signature: ML-DSA takes
- * it natively, ECDSA gets it hashed in ahead of the message. Using
+ * it natively, ECDSA gets it hashed in ahead of the message, Falcon signs it
+ * ahead of the message. Using
  * "<chainId>/<purpose>" means a vote signature can never be replayed as a
  * transaction, or on another chain, without any manual message prefixing.
  */

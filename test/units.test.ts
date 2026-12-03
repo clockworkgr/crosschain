@@ -3,7 +3,7 @@ import { txHash } from '../src/types/block.ts';
 import { decode, CodecError } from '../src/codec/reader.ts';
 import { encode } from '../src/codec/writer.ts';
 import { bytesEqual, sha256, toHex } from '../src/crypto/hash.ts';
-import { addressOf, keyPairFromSeed, sign, signContext, verify } from '../src/crypto/keys.ts';
+import { addressOf, keyPairFromSeed, Scheme, sign, signContext, verify } from '../src/crypto/keys.ts';
 import { WorkerVerifier } from '../src/crypto/verifier.ts';
 import { DoubleSignError, MemorySignStateStore, PrivValidator } from '../src/consensus/privval.ts';
 import { KvStoreApp } from '../src/app/kvstore.ts';
@@ -58,11 +58,12 @@ describe('keys and signatures', () => {
   const kp = keyPairFromSeed(seedFor('k'));
   const msg = new TextEncoder().encode('msg');
 
-  it('signs deterministically and binds the context', () => {
+  it('signs deterministically, or with fresh randomness under Falcon, and binds the context', () => {
     const ctx = signContext('c', 'tx');
     const s1 = sign(msg, kp.secretKey, ctx);
     const s2 = sign(msg, kp.secretKey, ctx);
-    expect(bytesEqual(s1, s2)).toBe(true);
+    expect(bytesEqual(s1, s2)).toBe(kp.scheme !== Scheme.falcon512);
+    expect(verify(s2, msg, kp.publicKey, ctx)).toBe(true);
     expect(verify(s1, msg, kp.publicKey, ctx)).toBe(true);
     expect(verify(s1, msg, kp.publicKey, signContext('c', 'vote'))).toBe(false);
     expect(verify(s1, msg, kp.publicKey, signContext('other', 'tx'))).toBe(false);

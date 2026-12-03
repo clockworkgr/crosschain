@@ -202,7 +202,9 @@ describe('core application', () => {
 
   it('keeps in the mempool a transaction checked between a block and the pass over the pool that follows it', async () => {
     const { app, aliceId } = await withAlice();
-    const send = (n: bigint) => tx([transferOp(aliceId, FAUCET_ID, 100n)], [alice], genesisTime + 60_000n + n);
+    // Each signed once: a scheme that signs with fresh randomness gives other bytes the second time.
+    const sent = new Map<bigint, Uint8Array>();
+    const send = (n: bigint) => sent.get(n) ?? sent.set(n, tx([transferOp(aliceId, FAUCET_ID, 100n)], [alice], genesisTime + 60_000n + n)).get(n)!;
     const pool = new Mempool(app);
     expect((await pool.addTx(send(1n))).status).toBe('added');
     // The block is finalized and written; the pool has not been told yet when the next transaction comes.

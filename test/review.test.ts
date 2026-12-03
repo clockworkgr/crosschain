@@ -180,15 +180,19 @@ describe('review regressions', () => {
     expect(reward(db, emptied, 100n, 10_000)).toBe(false);
   });
 
-  it.skipIf(DEFAULT_SCHEME !== Scheme.mlDsa44)('accepts both valid signatures a key can make over one body, whichever was seen first', async () => {
-    // Two valid signatures over one body can differ (a hedged signer beside this chain's deterministic one); the cache keeps every verified one.
+  it.skipIf(DEFAULT_SCHEME === Scheme.secp256k1)('accepts both valid signatures a key can make over one body, whichever was seen first', async () => {
+    // Two valid signatures over one body can differ (a hedged signer beside this chain's deterministic one, or any two signatures under Falcon); the cache keeps every verified one.
     const app = makeApp();
     await block(app);
     const body = { expiration: app.dynamic().time + 60_000n, operations: withFees([{ type: 'transfer' as const, from: FAUCET_ID, to: objectId(TYPE.account, 1), asset: CORE, amount: T(1) }], app.feeSchedule()) };
     const a = encodeTransaction(signTransaction(chainId, body, [faucet]));
-    // This chain's signer is deterministic; a hedged signer (FIPS 204's default) yields other valid bytes.
-    const hedged = ml_dsa44.sign(txBodyBytes(body), faucet.secretKey.subarray(1), { context: signContext(chainId, 'tx'), extraEntropy: crypto.getRandomValues(new Uint8Array(32)) });
-    const b = encodeTransaction({ ...body, signatures: [{ address: faucet.address, signature: new Uint8Array([Scheme.mlDsa44, ...hedged]) }] });
+    // This chain's ML-DSA signer is deterministic; a hedged signer (FIPS 204's default) yields other valid bytes.
+    // Under Falcon every signature is made with fresh randomness, and signing again is enough.
+    const other =
+      DEFAULT_SCHEME === Scheme.falcon512
+        ? sign(txBodyBytes(body), faucet.secretKey, signContext(chainId, 'tx'))
+        : new Uint8Array([Scheme.mlDsa44, ...ml_dsa44.sign(txBodyBytes(body), faucet.secretKey.subarray(1), { context: signContext(chainId, 'tx'), extraEntropy: crypto.getRandomValues(new Uint8Array(32)) })]);
+    const b = encodeTransaction({ ...body, signatures: [{ address: faucet.address, signature: other }] });
     expect(toHex(a)).not.toBe(toHex(b));
     expect((await app.checkTx(b)).ok).toBe(true); // the mempool saw B
     const r = await app.finalizeBlock({ height: app.lastHeight + 1n, time: app.dynamic().time + 1000n, txs: [a, b], proposerAddress: new Uint8Array(32), lastCommitSigners: [], misbehavior: [] });

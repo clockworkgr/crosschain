@@ -13,8 +13,8 @@
  * operation; wallets use it to fill the field in.
  *
  * Accounts and assets are referenced by object id. A transfer is therefore
- * about 50 bytes plus one signature (2421 bytes under ML-DSA-44, 65 under
- * secp256k1, tag included); the public key is looked up in the sender's
+ * about 50 bytes plus one signature (2421 bytes under ML-DSA-44, 667 under
+ * Falcon-512, 65 under secp256k1, tag included); the public key is looked up in the sender's
  * account.
  */
 import { decode, type Reader } from '../../codec/reader.ts';
