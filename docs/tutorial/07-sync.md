@@ -59,6 +59,7 @@ Serving side handlers for headers, sets and snapshots live in `src/node/node.ts`
 - `isConsensusDeciding()`: true while consensus is applying a block it decided.
 - `onBlockApplied()`: called after each synced block.
 - `scorePeer?(peerId, points, reason)`: optional, wired to `Network.score`.
+- `evidenceCommitted?(evidence)`: optional; "Told of the evidence in an old block fetched behind a state-sync join, which no executor applied here". The node wires it to the evidence pool's `markCommitted`.
 - `requestTimeoutMs?` (5000), `lagGraceMs?` (3000), `window?` (32), `perRequest?` (8), `maxPeers?` (4), `backfill?` (false unless set; the node sets it true by default), `retainBlocks?` (how many blocks the node keeps behind its head, the node's `retain.blocks`; backfill stops at that edge, and with it unset goes down to genesis).
 
 `MAX_SERVED = 64` caps how many blocks one `blocksResponse` carries, matching the decoder's limit of 64 entries in `src/p2p/messages.ts`, and `MAX_SERVED_BYTES = 16 MiB` caps their encoded size: sixty-four blocks at the 4 MiB default block limit would be a 256 MiB frame, far past what the transport accepts, so a count cap alone is not a size cap.
@@ -360,6 +361,8 @@ The height must be the one asked for; the block's hash must be the `lastBlockHas
         return;
       }
       this.d.store.saveBlock(m.block, m.commit, null);
+      // The chain has punished what this block carries: the pool must not take it in as new.
+      if (m.block.evidence.length > 0) this.d.evidenceCommitted?.(m.block.evidence);
       this.d.store.setLowestHeight(height);
       // The header kept alone for this height (a state-sync join fetched it) is now redundant; when it was the
       // highest one left, none remain.
@@ -369,7 +372,7 @@ The height must be the one asked for; the block's hash must be the `lastBlockHas
       if (height === 1n) this.d.log('info', 'backfill reached genesis');
 ```
 
-`saveBlock(..., null)` indexes the transactions as not executed here (`ok: null` in `TxLocation`). Then the header record of that height, if the join kept one, is deleted: the block carries its header now. Header records are contiguous from the marker up to the lowest block and backfill fills from the top down, so when the marker stood at or above this height the record just deleted was the last one, and the marker is cleared. The next step is scheduled from the `finally` clause, whatever happened: a saved block, a decline, a block off the chain or a request failure (timeout, disconnect, logged at debug level) all lead there, and if the lowest held height is still above the floor the next `backfill` runs on `setImmediate`, so backfill yields to everything else between blocks:
+`saveBlock(..., null)` indexes the transactions as not executed here (`ok: null` in `TxLocation`). No executor applied this block on this node, so nothing has told the evidence pool what it carries. A block with evidence is therefore handed to `evidenceCommitted`, an optional dependency the node wires to the pool's `markCommitted` ([chapter 8](08-node.md)): "The chain has punished what this block carries: the pool must not take it in as new." Until backfill reaches such a block, or with backfill off, a node that joined by state sync does not know of the evidence committed below its snapshot. Then the header record of that height, if the join kept one, is deleted: the block carries its header now. Header records are contiguous from the marker up to the lowest block and backfill fills from the top down, so when the marker stood at or above this height the record just deleted was the last one, and the marker is cleared. The next step is scheduled from the `finally` clause, whatever happened: a saved block, a decline, a block off the chain or a request failure (timeout, disconnect, logged at debug level) all lead there, and if the lowest held height is still above the floor the next `backfill` runs on `setImmediate`, so backfill yields to everything else between blocks:
 
 ```ts
       if (this.running && this.d.store.lowestHeight() > this.backfillFloor()) {

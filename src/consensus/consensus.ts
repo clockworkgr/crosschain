@@ -152,8 +152,12 @@ export class StaleHeightError extends Error {
 export interface ConsensusDeps {
   chainId: string;
   getState(): ChainState;
-  /** Execute and persist a decided block. Throws StaleHeightError if the state has already moved past it. */
-  applyBlock(block: Block, commit: Commit): Promise<void>;
+  /**
+   * Execute and persist a decided block. Throws StaleHeightError if the state has already moved past it.
+   * `alongside` is run where the block is saved, in the same store transaction if there is one: what it writes is
+   * there after a crash exactly when the block is.
+   */
+  applyBlock(block: Block, commit: Commit, alongside?: () => void): Promise<void>;
   /** A precommit arrived after the decision: store the fuller commit for the height just applied. */
   updateCommit(height: bigint, commit: Commit): void;
   /** Block time of a committed height, for evidence age. */
@@ -306,7 +310,7 @@ export class Consensus {
         votes.restore(r.votes.filter(ofIt), r.others.filter(ofIt));
         for (const round of r.heads.keys()) if (round > r.maxRound) r.heads.delete(round);
         // Nobody is taken as reported already: the proof may not have outlived the node that made it. One the chain
-        // has is refused by the pool when it is made again, which the node tells of the last blocks' evidence at start.
+        // has is refused by the pool when it is made again, which the node tells at start of the evidence in the blocks it holds.
         this.past.set(r.height, { validators, votes, maxRound: r.maxRound, proposals: r.heads, proposedTwice: new Set() });
       }
       if (this.past.size > 0) this.log('info', 'heights kept for evidence read back', { heights: this.past.size });
@@ -317,12 +321,14 @@ export class Consensus {
   }
 
   /** Write to the store, if there is one; what is kept there is a help, and a write that fails must not stop a round. */
-  private toKept(what: (kept: KeptHeights) => void): void {
-    if (!this.d.kept) return;
+  private toKept(what: (kept: KeptHeights) => void): boolean {
+    if (!this.d.kept) return true;
     try {
       what(this.d.kept);
+      return true;
     } catch (e) {
       this.log('warn', 'a height kept for evidence could not be written', { err: (e as Error).message });
+      return false;
     }
   }
 
@@ -340,10 +346,24 @@ export class Consensus {
    */
   writeEnded(): void {
     if (!this.hvs || this.d.getState().lastHeight < this.height) return;
+    this.writeHeight();
+  }
+
+  /**
+   * Write this height as it would be kept were it over now. A decision does so where its block is saved, so that a
+   * node that crashes any time after still holds what the height's validators signed up to the decision; what
+   * comes between then and the next height is written when that begins, or at a stop.
+   */
+  private writeHeight(): void {
+    if (this.written?.height === this.height && !this.written.changed) return;
     const maxRound = this.endRound();
     const within = (v: Vote) => v.round <= maxRound;
-    this.toKept((kept) => kept.save({ height: this.height, maxRound, heads: new Map([...this.heads].filter(([r]) => r <= maxRound)), votes: this.hvs.allVotes().filter(within), others: this.hvs.allAlternates().filter(within) }));
+    const done = this.toKept((kept) => kept.save({ height: this.height, maxRound, heads: new Map([...this.heads].filter(([r]) => r <= maxRound)), votes: this.hvs.allVotes().filter(within), others: this.hvs.allAlternates().filter(within) }));
+    // A write that failed is tried again when the height ends.
+    this.written = done ? { height: this.height, maxRound, changed: false } : null;
   }
+  /** The height last written whole, the round it was cut to, and whether a vote or a head came for it since. */
+  private written: { height: bigint; maxRound: number; changed: boolean } | null = null;
 
   stop(): void {
     if (this.running) this.writeEnded();
@@ -439,8 +459,10 @@ export class Consensus {
     this.past.set(this.height, { validators: this.validators, votes: this.hvs, maxRound, proposals: this.heads, proposedTwice: this.proposedTwice });
     for (const h of this.past.keys()) if (h + BigInt(PAST_HEIGHTS_KEPT) < next) this.past.delete(h);
     const [height, hvs, heads] = [this.height, this.hvs, this.heads];
+    // The decision wrote it with its block; it is written again only if something came since or it ended in another round.
+    const asWritten = this.written?.height === height && !this.written.changed && this.written.maxRound === maxRound;
     this.toKept((kept) => {
-      kept.save({ height, maxRound, heads, votes: hvs.allVotes(), others: hvs.allAlternates() });
+      if (!asWritten) kept.save({ height, maxRound, heads, votes: hvs.allVotes(), others: hvs.allAlternates() });
       kept.prune(next - BigInt(PAST_HEIGHTS_KEPT));
     });
   }
@@ -683,6 +705,7 @@ export class Consensus {
     if (!first) {
       heads.set(round, second);
       if (kept) this.toKept((k) => k.putHead(height, round, second));
+      else if (this.written) this.written.changed = true;
       return true;
     }
     if (reported.has(round) || sameHead(first, second)) return false;
@@ -894,6 +917,8 @@ export class Consensus {
   private addVote(v: Vote, fromPeer: string | null): void {
     if (v.height !== this.height) return;
     const { added, conflict } = this.hvs.add(v);
+    // A vote that was held already changes nothing; any other is held now, in the place or beside it.
+    if ((added || conflict) && this.written) this.written.changed = true;
     if (conflict) {
       this.report(makeDuplicateVoteEvidence(conflict, v));
       // The second vote is as signed as the first, and may complete a proof against another validator.
@@ -1243,12 +1268,13 @@ export class Consensus {
     const h = this.height;
     this.log('info', 'decided', { h, r, hash: p.hash, txs: p.proposal.block.txs.length });
     try {
-      await this.d.applyBlock(p.proposal.block, commit);
+      await this.d.applyBlock(p.proposal.block, commit, () => this.writeHeight());
     } catch (e) {
       if (e instanceof StaleHeightError) {
         this.log('info', 'block already applied by sync', { h });
       } else {
         this.log('error', 'failed to apply decided block; halting', { h, err: (e as Error).message });
+        this.written = null; // what was written with the block went with it
         this.stop();
         return;
       }

@@ -158,7 +158,7 @@ describe('mempool', () => {
     expect(mp.size).toBe(1);
   });
 
-  it('holds no more bytes than its limit, and puts out the newest of what lowered limits have no room for, with no commit to wait for', async () => {
+  it('holds no more bytes than its limit, and puts out the newest of equal payers that lowered limits have no room for, with no commit to wait for', async () => {
     // Each transaction is 'kNN=' and a value: 20 bytes.
     const t = (i: number) => tx(`k${String(i).padStart(2, '0')}=${'x'.repeat(16)}`);
     expect(t(0).length).toBe(20);
@@ -213,6 +213,51 @@ describe('mempool', () => {
     expect(few.list()).toEqual([t(0), t(1)]);
   });
 
+
+  it('puts out first what pays least for each byte, the newest first among equals, and what spent what those brought', async () => {
+    // The first byte is what the transaction pays, the second what it needs to have been applied before it (0 for
+    // nothing), the rest make up its length.
+    const t = (fee: number, length: number, id: number, needs = 0) => new Uint8Array([fee, needs, id, ...new Array<number>(length - 3).fill(0)]);
+    const applied = new Set<number>();
+    const app: KvStoreApp & { resetPending?: () => void } = new KvStoreApp();
+    app.checkTx = async (bytes: Uint8Array) => {
+      if (bytes[1] !== 0 && !applied.has(bytes[1]!)) return { ok: false, error: 'spends what is not there' };
+      applied.add(bytes[2]!);
+      return bytes[0] === 0 ? { ok: true } : { ok: true, fee: BigInt(bytes[0]!) };
+    };
+    app.resetPending = () => applied.clear();
+    const mp = new Mempool(app, { maxTxs: 10, maxBytes: 1000 });
+    const cheap = t(10, 10, 1); // 1 a byte
+    const dear = t(60, 20, 2); // 3 a byte: it pays most in all, and is not the oldest
+    const large = t(40, 40, 3); // 1 a byte, and newer than the other that pays so
+    const free = t(0, 10, 4); // the application says nothing of what it pays
+    const middling = t(20, 10, 5); // 2 a byte
+    const child = t(90, 10, 6, 3); // 9 a byte, and it spends what `large` brought
+    for (const x of [cheap, dear, large, free, middling, child]) expect((await mp.addTx(x)).status).toBe('added');
+    const evictions: number[] = [];
+    mp.on('evicted', (n) => evictions.push(n));
+
+    // Room for five: the one that pays nothing goes, though three are newer and one is larger.
+    mp.setLimit(5);
+    await mp.update([]);
+    expect(mp.list()).toEqual([cheap, dear, large, middling, child]);
+    // Room for four: of the two that pay 1 a byte the newer goes, and with it the one that spent what it brought,
+    // which is not counted among those put out.
+    mp.setLimit(4);
+    await mp.update([]);
+    expect(mp.list()).toEqual([cheap, dear, middling]);
+    expect(evictions).toEqual([1, 1]);
+    // What stays keeps the order it came in, which is the order a block takes it in.
+    expect(mp.reap(1000)).toEqual([cheap, dear, middling]);
+    // Bytes count as places do: 30 of the 40 held are allowed, and the cheapest for each byte makes the room.
+    const narrow = new Mempool(app, { maxTxs: 4, maxBytes: 40 });
+    applied.clear();
+    for (const x of [cheap, dear, middling]) expect((await narrow.addTx(x)).status).toBe('added');
+    narrow.setLimit(3);
+    await narrow.update([]);
+    expect(narrow.list()).toEqual([dear, middling]);
+    expect(narrow.bytes).toBe(30);
+  });
   it('remembers the last transactions it saw, the newest taking the oldest one\'s place', async () => {
     const mp = new Mempool(new KvStoreApp(), { cacheSize: 3 });
     const seen = async (t: string) => (await mp.addTx(tx(t))).status === 'seen';

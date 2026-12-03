@@ -4,7 +4,7 @@ import { CoreApp, migrateRecentTxIndex, openObjectDatabase } from '../src/app/co
 import { makeAuthority, type Authority } from '../src/app/core/authority.ts';
 import { signedTxBytes, signTransaction, withFees } from '../src/app/core/client.ts';
 import { appGenesisBytes, authorityJson, DEFAULT_FEES } from '../src/app/core/genesis.ts';
-import { calculateFee, encodeTransaction, type Operation, type OperationDraft } from '../src/app/core/tx.ts';
+import { calculateFee, decodeTransaction, encodeTransaction, type Operation, type OperationDraft } from '../src/app/core/tx.ts';
 import { AccountType, AssetType, BalanceType, CORE_TYPES, RecentTxType, TYPE } from '../src/app/core/types.ts';
 import { chunkFromBytes, exportSnapshot, importSnapshot } from '../src/app/core/snapshot.ts';
 import { decode } from '../src/codec/reader.ts';
@@ -93,7 +93,11 @@ describe('core application', () => {
   it('creates accounts and transfers, charging flat fees into the fee pool', async () => {
     const app = makeApp();
     const create = tx([createOp('alice', makeAuthority([alice.publicKey]))]);
-    expect(await app.checkTx(create)).toEqual({ ok: true });
+    // A check that passes says what the transaction pays, which is all the mempool reads of it.
+    const checked = await app.checkTx(create);
+    expect(checked.ok).toBe(true);
+    expect(checked.fee).toBe(decodeTransaction(create).operations.reduce((sum, op) => sum + op.fee, 0n));
+    expect(checked.fee! > 0n).toBe(true);
     const r1 = await block(app, [create]);
     expect(r1.txResults).toEqual([{ ok: true }]);
     const a = app.accountByName('alice')!;

@@ -8,6 +8,7 @@ import { KvStoreApp } from '../src/app/kvstore.ts';
 import { MemorySignStateStore } from '../src/consensus/privval.ts';
 import { toHex } from '../src/crypto/hash.ts';
 import { sign, signContext, keyPairFromSeed } from '../src/crypto/keys.ts';
+import { MemoryBlockStore } from '../src/store/blockstore.ts';
 import { MemoryEnv, MemoryKv, type KvEnv } from '../src/store/kv.ts';
 import { blockHash } from '../src/types/block.ts';
 import { proposalSignBytes } from '../src/types/proposal.ts';
@@ -95,6 +96,19 @@ describe('persistence and recovery', () => {
     net.nodes[4] = again;
     await again.start();
     expect(again.consensus.messagesForPeer().pastHeads.some((h) => h.height === late)).toBe(true);
+    // The store marked the one block that carried the proof, and the pool was told of it from there: however far
+    // back that block lies, as long as it is held.
+    const marked = again.store.evidenceHeights();
+    expect(marked.length).toBe(1);
+    const carried = again.store.loadBlock(marked[0]!)!;
+    expect(carried.block.evidence.map((e) => e.kind)).toEqual(['duplicateProposal']);
+    expect(again.evidencePool.held.committed).toBe(1);
+    // The mark goes with the block.
+    const other = new MemoryBlockStore();
+    other.saveBlock(carried.block, carried.commit);
+    expect(other.evidenceHeights()).toEqual(marked);
+    other.deleteBlock(marked[0]!);
+    expect(other.evidenceHeights()).toEqual([]);
     for (const k of [0, 1, 2, 3].map((i) => keyPairFromSeed(net!.validatorSeed(i)))) {
       await again.consensus.handleProposal({ ...unsigned, signature: sign(proposalSignBytes(chainId, unsigned), k.secretKey, signContext(chainId, 'proposal')) }, null);
     }
@@ -144,21 +158,20 @@ describe('persistence and recovery', () => {
     const own = noting();
     await run(own.env, undefined);
     const applied = own.writes.filter((w) => w.endsWith('inside'));
-    expect(applied.length).toBeGreaterThanOrEqual(6);
-    expect(own.transactions()).toBe(applied.length / 2);
-    applied.forEach((w, i) => expect(w).toBe(i % 2 === 0 ? 'chain inside' : 'app inside'));
+    expect(applied.length).toBeGreaterThanOrEqual(9);
+    expect(own.transactions()).toBe(applied.length / 3);
+    // Between the two, the height as consensus keeps it for evidence: a crash leaves the block and what its validators signed, or neither.
+    applied.forEach((w, i) => expect(w).toBe(['chain inside', 'kept inside', 'app inside'][i % 3]));
     // Every write of the application after genesis was inside one.
     expect(own.writes.filter((w) => w === 'app alone').length).toBe(1);
-    // An application handed to the node keeps its state where the node cannot see: the chain's writes commit on their own, as before.
+    // An application handed to the node keeps its state where the node cannot see: the chain's writes commit on their own, as before,
+    // and the kept height on its own after each.
     const other = noting();
     await run(other.env, new CoreApp({ genesis: net.genesis, verifier, kv: new MemoryKv() }));
     expect(other.transactions()).toBe(0);
-    // The heights consensus keeps for evidence are written between blocks, in neither case as part of one.
-    const blocks = other.writes.filter((w) => !w.startsWith('kept '));
-    expect(blocks.every((w) => w === 'chain alone')).toBe(true);
+    expect(other.writes.every((w) => w === 'chain alone' || w === 'kept alone')).toBe(true);
+    const blocks = other.writes.map((w, i) => (w === 'chain alone' && other.writes[i + 1] === 'kept alone' ? i : -1)).filter((i) => i >= 0);
     expect(blocks.length).toBeGreaterThanOrEqual(3);
-    for (const w of [...own.writes, ...other.writes]) if (w.startsWith('kept ')) expect(w).toBe('kept alone');
-    expect(own.writes.some((w) => w === 'kept alone')).toBe(true);
   });
 
   it('double-sign evidence is built, included in a block, and handed to the app', async () => {

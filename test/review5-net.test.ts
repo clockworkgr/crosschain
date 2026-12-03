@@ -726,6 +726,68 @@ describe('the mempool', () => {
     }
   });
 
+  it('admits nothing between two re-checks of a pass, and takes what a re-check says a transaction pays', async () => {
+    // Byte 0 names the transaction. 2 passes only once 3 has been applied; a re-check of 1 waits at a gate, which is
+    // where a transaction arriving then would be applied ahead of 2 if the pool let it.
+    const applied: number[] = [];
+    let gate: Promise<void> | null = null;
+    let open: () => void = () => {};
+    let atGate: () => void = () => {};
+    const fees = new Map<number, bigint>([[1, 5n], [4, 9n]]);
+    const app = {
+      checkTx: async (bytes: Uint8Array, opts: CheckTxOptions = {}) => {
+        const id = bytes[0]!;
+        if (opts.admit === undefined && id === 1 && gate) {
+          atGate();
+          await gate;
+        }
+        const refused = opts.admit?.() ?? null;
+        if (refused !== null) return { ok: false, error: refused };
+        if (id === 2 && applied.length > 0 && !applied.includes(3) && !applied.includes(0)) return { ok: false, error: 'spends what is not there' };
+        applied.push(id);
+        return { ok: true, fee: fees.get(id) };
+      },
+      resetPending: () => void (applied.length = 0),
+    } as unknown as Application;
+    const t = (id: number) => Uint8Array.of(id, 0, 0, 0);
+    const mp = new Mempool(app, { maxTxs: 10 });
+    // 0 brings what 2 spends; a block then takes 0, and with it what 2 needs.
+    for (const id of [0, 1, 2]) expect((await mp.addTx(t(id))).status).toBe('added');
+    const reached = new Promise<void>((r) => (atGate = r));
+    gate = new Promise<void>((r) => (open = r));
+    const pass = mp.update([t(0)]);
+    await reached;
+    // The pass is between beginning the pending state again and re-checking 2. 3 would bring what 2 spends.
+    const late = mp.addTx(t(3));
+    await new Promise((r) => setTimeout(r, 5));
+    expect(applied).toEqual([]);
+    open();
+    gate = null;
+    await pass;
+    // 2 was judged without 3 and left; 3 came in after the pass, and a block takes what is pooled in this order.
+    expect((await late).status).toBe('added');
+    expect(mp.list()).toEqual([t(1), t(3)]);
+    expect(applied).toEqual([1, 3]);
+
+    // What a transaction pays is taken from its last check: 3 said nothing of it when it came and now pays most,
+    // so of the three it is 4 that goes.
+    expect((await mp.addTx(t(4))).status).toBe('added');
+    fees.set(1, 50n);
+    fees.set(3, 70n);
+    await mp.update([]);
+    mp.setLimit(2);
+    await mp.update([]);
+    expect(mp.list()).toEqual([t(1), t(3)]);
+    // And one the application no longer names a fee for pays nothing, whatever it paid before.
+    fees.delete(1);
+    fees.set(3, 20n);
+    mp.setLimit(10);
+    await mp.update([]);
+    mp.setLimit(1);
+    await mp.update([]);
+    expect(mp.list()).toEqual([t(3)]);
+  });
+
   it('counts the bytes of a transaction once: while it is checked, when it is pooled, and when the same one is checked twice at once', async () => {
     const big = (n: number) => new Uint8Array(20).fill(n);
     {

@@ -1,11 +1,11 @@
 # 15. The tests
 
 `npm test` runs `vitest run` (the `test` script in `package.json`) over every file matching
-`test/**/*.test.ts`: thirty-three files, 342 cases, about 12,000 lines counting the shared harness
+`test/**/*.test.ts`: thirty-three files, 344 cases, about 12,000 lines counting the shared harness
 in `test/helpers.ts` and the setup file. The whole suite takes about two minutes under the
 default ML-DSA-44 keys; nearly all of that time is the network scenarios, which run real
 consensus timers. The same suite runs
-on the chain's other signature scheme with `CHAIN_SCHEME=secp256k1 npm test` (341 passing and
+on the chain's other signature scheme with `CHAIN_SCHEME=secp256k1 npm test` (343 passing and
 one skipped, the case that is about ML-DSA signing): every testnet and application genesis the
 suites build names the scheme `DEFAULT_SCHEME` resolves to ([chapter 2](02-crypto.md)), and
 every key is derived with it. It also runs with the object database's accelerators turned off
@@ -29,7 +29,7 @@ the external review and the later cases of the same kind, `review2` five more th
 span several layers, and `review3` the twelve regressions of the review of the paging and
 scheme work (the memory guard, the node and the signature schemes), which this chapter lists
 by title at the end of the suites, `review4` thirteen cases, most for the items the first review
-noted and left, and the four `review5` files 78 cases for failures and unusual callers at the
+noted and left, and the four `review5` files 79 cases for failures and unusual callers at the
 edges of every layer: `review5-net` the peer layer, sync, consensus intake and the mempool,
 `review5-node` the node, the executor and the block store, `review5-app` the application, the
 object database and the codec, and `review5-rpc` the RPC server, the keystore, the command
@@ -395,7 +395,7 @@ then walks every case by its exact title.
 
 ### test/units.test.ts
 
-Twelve unit tests on the smallest pieces: the codec ([01](01-codec.md)), keys and the worker
+Thirteen unit tests on the smallest pieces: the codec ([01](01-codec.md)), keys and the worker
 verifier ([02](02-crypto.md)), the validator set ([03](03-types.md)), the signing guard
 ([04](04-consensus.md)) and the mempool ([05](05-mempool-executor.md)). Nothing here starts a
 node.
@@ -461,9 +461,10 @@ same bytes again are `'seen'`, `bad` (no `=`) is `'invalid'`, 100 bytes is `'too
 `b=2` is `'added'`. `reap(1_000_000)` returns `['a=1', 'b=2']` in arrival order; `reap(8)` fits
 only one. After `update([tx('a=1')])`, the committed transaction is gone and `size` is 1.
 
-**`it('holds no more bytes than its limit, and puts out the newest of what lowered limits have no room for, with no commit to wait for')`**.
+**`it('holds no more bytes than its limit, and puts out the newest of equal payers that lowered limits have no room for, with no commit to wait for')`**.
 A `Mempool` of ten places and 100 bytes over the key-value application, whose `checkTx` is
-wrapped to note what it is asked. Five transactions of 20 bytes are `added` and the pool's
+wrapped to note what it is asked. That application reports no fee, so every transaction here
+pays the same, nothing, and what goes is the newest. Five transactions of 20 bytes are `added` and the pool's
 `bytes` is 100: with half its places free it is full, `accepting` is false, and a sixth is
 answered `full` without the application being asked. `update` with the first as committed
 leaves 80 bytes and the sixth is `added`. `setLimit(3)` makes `currentByteLimit` 30, one
@@ -476,6 +477,27 @@ is not `seen`, and with the limit back at ten it is `added`. A second pool of fo
 bytes to spare is lowered to two places and, after an `update`, holds its two oldest; raised
 to four and lowered to two again, where what it holds fits, it starts no pass and still holds
 them.
+
+**`it('puts out first what pays least for each byte, the newest first among equals, and what spent what those brought')`**.
+The order in which a pool above its limits puts transactions out ([05](05-mempool-executor.md),
+`pass`). A transaction here is a byte array `t(fee, length, id, needs)`: its first byte is
+what it pays, its second the id of a transaction that must have been applied before it (0 for
+none), its third its own id, and zeros fill it to its length. The key-value application's
+`checkTx` is replaced by one that refuses a transaction whose `needs` is not among the ids
+applied since the last `resetPending`, notes the id otherwise, and answers `{ ok: true }` for
+a fee of 0 and `{ ok: true, fee }` for any other. Six are added to a pool of ten places and
+1,000 bytes, in this order: `cheap` (pays 10, 10 bytes: 1 a byte), `dear` (60, 20 bytes: 3 a
+byte, the most in all and not the oldest), `large` (40, 40 bytes: 1 a byte), `free` (no fee,
+10 bytes), `middling` (20, 10 bytes: 2 a byte) and `child` (90, 10 bytes: 9 a byte, and it
+needs `large`). `setLimit(5)` and an `update([])` leave the other five: `free` went, though
+three are newer and one is larger. `setLimit(4)` leaves `cheap`, `dear` and `middling`: of the
+two that pay 1 a byte the newer, `large`, was put out, and `child`, which paid most of all for
+a byte, failed its re-check without `large` and left with it. The `evicted` event fired twice
+with 1: `child` is not counted. `reap(1000)` returns the three in the order they came, which
+is the order a block takes them in. Last, bytes count as places do: a pool of four places and
+40 bytes takes `cheap`, `dear` and `middling`, 40 bytes; `setLimit(3)` leaves it three places
+and 30 bytes, and what stays is `dear` and `middling`, 30 bytes, the cheapest for each byte
+having made the room.
 
 **`it('remembers the last transactions it saw, the newest taking the oldest one\'s place')`**.
 A `Mempool` with `cacheSize: 3`. Three transactions are `'added'` and then committed through
@@ -1215,8 +1237,14 @@ Within 30 s every validator's application has a `slashed` entry of kind `duplica
 at `late`, and each has exactly one entry. The node is then stopped and reopened a second
 time and shown the same four proposals: `pastHeads` still has `late`, the evidence pool has
 nothing pending (a proof made again is refused, the node having told the pool at its
-start what the last blocks carried, `knowCommittedEvidence`), and after three more heights
-every application still has exactly one slash. In the first restart the restarted node held the
+start what the blocks it holds carried, `knowCommittedEvidence`), and after three more heights
+every application still has exactly one slash. Before the proposals are shown the second
+time, the test looks at how the pool came to know: `store.evidenceHeights()` names exactly one
+height, the block there carries one piece of evidence, of kind `duplicateProposal`, and
+`evidencePool.held.committed` is 1. The store marked the block when it saved it and the node
+read it from the mark, however far back the block lies ([chapter 10](10-store.md)). The mark
+goes with the block: the same block saved to a `MemoryBlockStore` gives the same list, and
+after `deleteBlock` of that height the list is empty. In the first restart the restarted node held the
 first head, made the evidence from the second, and the evidence went the usual way through
 gossip and a block. Without the store the second proposal would have been for a height the
 node knows nothing of, and dropped.
@@ -1232,15 +1260,18 @@ core application (one faucet account, no inflation) is made unstarted, and `run(
 makes node 0 over the given environment, with a fresh `MemorySignStateStore` since each run is a
 chain from genesis, starts it, waits for height 3 and stops it. First
 with `app` undefined, so the node builds its own `CoreApp` on the environment's `app` store: at
-least six writes were made inside a transaction, there were exactly half as many transactions
-as such writes, and they alternate `chain inside`, `app inside`, the chain's writes first, as
-the persistence order has them. Exactly one application write was made outside a transaction,
-the one that stored genesis. Then with a `CoreApp` constructed by the test over a separate
-`MemoryKv`: the environment saw no transaction at all, and every write it saw but those to
-the `kept` store, at least three, is `chain alone`, since that application's store is not in the environment and the executor
-was given no `transaction`. The heights consensus keeps for evidence are written between
-blocks and in neither run as part of one: every write to `kept` in either run is `kept alone`,
-and the first run made at least one. In memory the two orders leave the same state, which is why the
+least nine writes were made inside a transaction, there were exactly a third as many
+transactions as such writes, and they come in threes, `chain inside`, `kept inside`,
+`app inside`: the chain's writes first, as the persistence order has them, then the height as
+consensus keeps it for evidence (the `alongside` that `decide` hands to `applyBlock`,
+[chapter 4](04-consensus.md)), then the application's. A crash therefore leaves the block
+and what its validators signed up to the decision, or neither. Exactly one application write
+was made outside a transaction, the one that stored genesis. Then with a `CoreApp`
+constructed by the test over a separate `MemoryKv`: the environment saw no transaction at
+all, and every write it saw is `chain alone` or `kept alone`, since that application's store
+is not in the environment and the executor was given no `transaction`. At least three times
+a `chain alone` is followed directly by a `kept alone`: the kept height is a write of its
+own right after the block's. In memory the two orders leave the same state, which is why the
 test looks at the calls; on LMDB the first is one flush to the device per block and the second
 two.
 
@@ -1467,7 +1498,8 @@ the faucet; height is 0; a proof of the faucet verifies against `lastAppHash`; `
 name containing a NUL byte resolve to `null`.
 
 **`it('creates accounts and transfers, charging flat fees into the fee pool')`**. `checkTx` of
-the registration is `{ ok: true }`; block 1 creates alice as `3.1` with the faucet as registrar
+the registration is `ok`, and its `fee` is the sum of the fees the transaction's operations
+state, more than zero: that is what the mempool reads of it. Block 1 creates alice as `3.1` with the faucet as registrar
 and charges the faucet `FEES.accountCreate`; block 2 pays her 5,000 plus a transfer fee; block 3
 has alice pay 100 back and pay her own fee. The community pool holds exactly
 `FEES.accountCreate + 2n * FEES.transfer`, height is 3, and the `appHash` returned by
@@ -1979,7 +2011,8 @@ with `/invalid signature/`, not with a different price.
 
 **`it('refuses an operation stating less than the schedule, and charges exactly what is stated')`**.
 A transfer stating 99 fails `checkTx` with
-`/operation 0 states a fee of 99, the schedule requires 100/`; 100 passes. Stating 1,000 or 250
+`/operation 0 states a fee of 99, the schedule requires 100/`; 100 passes, the check answering
+`{ ok: true, fee: 100n }`. Stating 1,000 or 250
 is allowed and that is what moves: the faucet's balance drops by the stated amounts and the
 pool rises by them. A transaction that fails in a block (a transfer to the sender itself,
 stating 1,000) pays what it states as well: the faucet is down by a further 1,000. On
@@ -3308,7 +3341,7 @@ verifier rejects with `/closed/`.
 
 ### test/review5-net.test.ts
 
-Twenty-two tests for the peer layer, block sync, state sync, what consensus takes in ahead of
+Twenty-four tests for the peer layer, block sync, state sync, what consensus takes in ahead of
 its round or its height, and the mempool, each at an edge: a failure, a peer that misbehaves, or two things
 happening at once. They are listed by group and title with what each sets up and asserts.
 
@@ -3474,7 +3507,7 @@ encoding of `ValidatorSet.create([])` decodes to a set of size 0, and so does an
 followed by a proposer index of −1. An empty list followed by 0, 5 or −2 throws
 `/proposer index out of range/`.
 
-`the mempool`, five cases. `gatedApp()` is an application whose `checkTx` waits on a gate,
+`the mempool`, six cases. `gatedApp()` is an application whose `checkTx` waits on a gate,
 then asks `admit` as the core application does after its last wait, refuses the byte `0xee`
 after admitting it, and notes what it applied.
 
@@ -3509,6 +3542,34 @@ started its own and re-checked the whole pool. In the fourth the hook pauses the
 the check applied its transaction: that transaction is `added`, since its writes are in the
 pending state and only the pool can account for them, and the next one is `paused`: one
 pooled, one in the pending state.
+
+**`it('admits nothing between two re-checks of a pass, and takes what a re-check says a transaction pays')`**.
+Two things a pass over the pool does ([05](05-mempool-executor.md), `passing` and the fee a
+re-check gives). The application here is the test's own. A transaction is four bytes, the
+first its id. `checkTx` asks `admit` when it is given one and returns the refusal as a failed
+check; it refuses transaction 2 when something has been applied since the last `resetPending`
+and neither 0 nor 3 is among it; otherwise it notes the id in `applied` and answers with the
+fee a map names for that id, at first 5 for transaction 1 and 9 for 4 and none for the rest.
+A re-check (a call without `admit`) of transaction 1 waits at a gate while one is set. 0, 1
+and 2 are `added` to a pool of ten places: 0 brings what 2 spends. Then the gate is set and
+`update([t(0)])` is called, a block having taken 0. The pass drops 0, begins the pending
+state again and stops in the re-check of 1, before 2 has been checked again. At that moment 3,
+which would bring what 2 spends, is given to `addTx`. Five milliseconds later `applied` is
+still empty: 3 has not been checked. The gate is opened and the pass ends. 2 was judged
+without 3 and left the pool; 3 is `added` once the pass is over; the pool lists 1 and 3, and
+`applied` is `[1, 3]`, the order a block takes them in. Had 3 been admitted during the pass,
+2 would have passed its re-check on what 3 brought and then failed in a block, which takes 2
+before 3.
+
+The second half is the fee. 4 is `added`, and the pool holds 1 (pays 5), 3 (nothing was said
+when it came) and 4 (pays 9). The map is changed to 50 for 1 and 70 for 3, and an `update([])`
+re-checks all three. `setLimit(2)` and another `update([])` leave 1 and 3: by the figures of
+the last check it is 4 that pays least, where by those of its arrival it would have been 3.
+The first `update` is needed because the eviction of a pass runs before its re-check and
+goes by the fees of the check before. Then the map loses its entry for 1 and names 20 for 3,
+the limit goes back to ten, an `update([])` re-checks, and `setLimit(1)` with an `update([])`
+leaves 3 alone: a transaction the application no longer names a fee for pays nothing,
+whatever it paid before.
 
 **`it('counts the bytes of a transaction once: while it is checked, when it is pooled, and when the same one is checked twice at once')`**.
 Three pools. The first has 30 bytes and is given two transactions of 20 at once through the

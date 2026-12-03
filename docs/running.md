@@ -17,7 +17,7 @@ the subject of the [tutorial](tutorial/00-overview.md); design decisions are in
 ```sh
 git clone <this repository> crosschain && cd crosschain
 npm install
-npm test                 # 342 tests, about two minutes
+npm test                 # 344 tests, about two minutes
 CHAIN_SCHEME=secp256k1 npm test   # the same suite on secp256k1 keys (one ML-DSA-only case is skipped)
 INDEX_TREES=0 npm test   # the same suite with every index B+ tree dropped from the start: lookups and scans through the store
 TREES=0 npm test         # and with every Merkle tree dropped: roots and proofs from the stored chunks and nodes; the two combine
@@ -655,11 +655,11 @@ among the top `maxValidators`; the engine applies set changes two heights later.
    empty one may sign something else for a height, round and step it has signed already, and
    the two signatures are evidence. What a node holds of other validators' signatures to find
    such evidence in, the votes and proposal heads of the last 16 heights, is written to the
-   store named `kept` in its data directory as each height ends and read back at a start (`heights
+   store named `kept` in its data directory, each height with its block when it is decided and again as it ends if anything came since, and read back at a start (`heights
    kept for evidence read back`, with how many), so a node stopped and started again still
    reports a validator whose second signature reaches it afterwards. A height not yet decided
-   when the node stops is not among them, a crash loses the height decided last where a clean
-   stop writes it, which proposers were already reported is not kept (a proof may be made a second time, and the pool refuses one that the last 16 blocks carried), and a node that joined from a snapshot has none from before the join. A node guards against the common form of that accident: a
+   when the node stops is not among them, a crash keeps the height decided last as it was at the decision and loses the votes and proposal heads that came after it, where a clean
+   stop writes them, which proposers were already reported is not kept (a proof may be made a second time, and the pool refuses one that a block the node holds carried: the store marks the blocks with evidence and the node reads them at its start), and a node that joined from a snapshot has none from before the join, nor the blocks below it that say what evidence the chain has already taken, until backfill fetches them (each tells the pool what it carries; with `stateSync.backfill` off the node never learns it). A node guards against the common form of that accident: a
    validator signs nothing from its start until it has heard from a peer and is behind none
    it has heard from (the log line `validator signing` marks the moment), so one that comes
    back without the file does not sign the heights those peers decided while it was away. It
@@ -730,7 +730,8 @@ node's answer, unproven.
   hash are pruned and neither a header still held nor the chain state (the sets of the last,
   the current and the next height) names it. Account history is never pruned and grows
   with use. The heights kept for evidence (the store `kept`) are the votes and proposal heads
-  of the last 16 heights, written once as each height ends and deleted as it leaves the
+  of the last 16 heights, written with each height's block when it is decided, once more as
+  the height ends if a vote or a head came since, and deleted as it leaves the
   window: with N validators about 2N votes for each round, each with its signature (about
   2.4 KiB a vote under ML-DSA-44), so about 0.5 MiB a height for 100 ML-DSA-44 validators and
   one round, some 8 MiB held and 0.5 MiB written with every block. The application store holds, beside the objects,
@@ -812,7 +813,8 @@ node's answer, unproven.
   per drop) and asks again at every sample. The mempool's limit follows the level rather than the pool being
   paused: the pool holds at most 10,000 transactions and 64 MiB of them, and admits up to
   the level's share of both. What it holds above a lowered limit is put out when the limit
-  is lowered, the newest first and whatever it pays, without waiting for a commit, so a
+  is lowered, the transactions that pay least in fees for each byte first and the newest
+  first among those that pay the same, without waiting for a commit, so a
   chain that has stopped committing sheds too (`mempool: transactions put out, its limits are lowered`, with
   how many), and may be sent again; transactions are
   admitted again as soon as the pool is below the limit; while the pool would

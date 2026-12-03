@@ -8,7 +8,9 @@
  *
  * Persistence order matters for crash recovery:
  *   1. app.finalizeBlock      (in memory, gives app hash and validator updates)
- *   2. save block, commit, new chain state   (fsync)
+ *   2. save block, commit, new chain state   (fsync), and with them what
+ *      the caller hands over to be written alongside (consensus: the height
+ *      as it keeps it for evidence)
  *   3. app.commit             (app persists)
  * If the process dies between 2 and 3 the app is one block behind the chain
  * state on restart. `open` detects this through app.info() and replays the
@@ -146,8 +148,9 @@ export class BlockExecutor {
     return this.d.store.loadValidatorSet(header.validatorsHash);
   }
 
-  applyBlock(block: Block, commit: Commit): Promise<void> {
-    const run = this.chain.then(() => this.doApply(block, commit));
+  /** `alongside` is run with the block's writes, inside their store transaction where there is one (doApply). */
+  applyBlock(block: Block, commit: Commit, alongside?: () => void): Promise<void> {
+    const run = this.chain.then(() => this.doApply(block, commit, alongside));
     this.chain = run.catch(() => {});
     return run;
   }
@@ -198,7 +201,7 @@ export class BlockExecutor {
     return { height: h, time: block.header.time, txs: block.txs, proposerAddress: block.header.proposerAddress, lastCommitSigners, misbehavior };
   }
 
-  private async doApply(block: Block, commit: Commit): Promise<void> {
+  private async doApply(block: Block, commit: Commit, alongside?: () => void): Promise<void> {
     const h = block.header.height;
     if (h !== this.state.lastHeight + 1n) throw new StaleHeightError(`block ${h} but state is at ${this.state.lastHeight}`);
 
@@ -228,12 +231,14 @@ export class BlockExecutor {
       let inside: Promise<void> = Promise.resolve();
       this.d.transaction(() => {
         save();
+        alongside?.();
         if (typeof app.commitSync === 'function') app.commitSync();
         else inside = app.commit();
       });
       persisted = inside;
     } else {
       save();
+      alongside?.(); // a write of its own, next to the block's
       persisted = this.d.app.commit();
     }
     await persisted;

@@ -109,6 +109,15 @@ proposer. A failure in a block is therefore rare: a transaction valid when it wa
 pooled and invalid by the time its block is applied (an earlier transaction of the
 block spent the balance, the schedule changed), or one a proposer included unchecked.
 
+A check that passes tells the mempool what the transaction pays: the sum of the fees
+its operations state (`CheckTxResult.fee`). The pool uses it for one thing. When the
+node is short of memory and lowers the pool's limits, what the pool holds above them
+is put out, and the transactions that pay least for each byte of their length go
+first, the newest first among those that pay the same (`src/mempool.ts`). Stating
+more than the schedule asks therefore keeps a transaction longer in a pool that is
+shedding. It does not bring it into a block sooner, since blocks take the pool's
+oldest first, and it does not get it into a pool that is full.
+
 The fee payer per operation is unchanged (DESIGN.md section 7): the sender, the
 registrar, the account being updated, the issuer, the operator, or the delegator.
 

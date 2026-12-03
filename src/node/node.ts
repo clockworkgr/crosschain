@@ -10,7 +10,7 @@ import type { Application } from '../app/types.ts';
 import { CoreApp } from '../app/core/app.ts';
 import { loadAppGenesis } from '../app/core/genesis.ts';
 import { KvKeptHeights } from '../consensus/kept.ts';
-import { Consensus, DEFAULT_LIMITS, DEFAULT_TIMEOUTS, PAST_HEIGHTS_KEPT, type ConsensusTimeouts } from '../consensus/consensus.ts';
+import { Consensus, DEFAULT_LIMITS, DEFAULT_TIMEOUTS, type ConsensusTimeouts } from '../consensus/consensus.ts';
 import { EvidencePool, evidenceId, verifyEvidence } from '../consensus/evidence.ts';
 import { decodeEvidence, encodeEvidence, evidenceHeight, evidenceValidator } from '../types/evidence.ts';
 import { decode } from '../codec/reader.ts';
@@ -472,7 +472,7 @@ export class Node {
     this.consensus = new Consensus({
       chainId: this.chainId,
       getState: () => this.executor.state,
-      applyBlock: (b, c) => this.executor.applyBlock(b, c),
+      applyBlock: (b, c, alongside) => this.executor.applyBlock(b, c, alongside),
       updateCommit: (h, c) => this.executor.updateCommit(h, c),
       blockTimeAt: (h) => this.executor.blockTimeAt(h),
       requestBlock: (height) => this.network.broadcast({ type: 'blockRequest', height }),
@@ -505,6 +505,7 @@ export class Node {
       limits,
       network: this.network,
       requester: this.requester,
+      evidenceCommitted: (evidence) => this.evidencePool.markCommitted(evidence),
       isConsensusDeciding: () => this.consensus.isDeciding,
       onBlockApplied: () => {
         this.holdSigningIfBehind();
@@ -894,14 +895,14 @@ export class Node {
   private arenaLimit_: number | null = null;
 
   /**
-   * Tell the evidence pool what the last blocks carried. The pool forgets what was committed when the node stops,
-   * and consensus reads back the heights it kept: a second half that comes again would make a proof the chain
-   * already has, and this node would propose it a second time. A proof about a kept height is in a block after
-   * that height, so the blocks since the oldest height kept are the ones to read.
+   * Tell the evidence pool what the blocks held carried. The pool forgets what was committed when the node stops,
+   * and without it a proof the chain already has would be taken in when it is gossiped again, or made again from
+   * the heights consensus reads back, and proposed a second time. The store marks each block that carries
+   * evidence, so only those are read; they are held for as long as evidence may reach back, which is as long as
+   * the pool itself would have remembered them.
    */
   private knowCommittedEvidence(): void {
-    const last = this.executor.state.lastHeight;
-    for (let h = last > BigInt(PAST_HEIGHTS_KEPT) ? last - BigInt(PAST_HEIGHTS_KEPT) : 1n; h <= last; h++) {
+    for (const h of this.store.evidenceHeights()) {
       const evidence = this.store.loadBlock(h)?.block.evidence;
       if (evidence && evidence.length > 0) this.evidencePool.markCommitted(evidence);
     }

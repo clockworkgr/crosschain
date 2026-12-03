@@ -1,7 +1,10 @@
 /**
  * The mempool holds transactions that passed the application's checkTx and
  * are waiting to be included in a block. Consensus treats them as opaque
- * bytes. Order is first in, first out.
+ * bytes. Order is first in, first out: a block takes the oldest first, since
+ * a later transaction may spend what an earlier one brought. Only when the
+ * pool holds more than it has room for does what a transaction pays count:
+ * the ones that pay least for each byte are put out first.
  *
  * Validity depends on state (balances, the block time a transaction expires
  * against, the recent transaction ids), so after every commit each remaining
@@ -39,6 +42,8 @@ export class Mempool extends EventEmitter<{ tx: [hash: Uint8Array, tx: Uint8Arra
   private readonly opts: MempoolOptions;
   /** Insertion order is FIFO order. */
   private readonly txs = new Map<string, Uint8Array>();
+  /** What each pooled transaction pays in fees, as the application's check gave it. One it gave nothing for is not here and counts as zero. */
+  private readonly fees = new Map<string, bigint>();
   /** The hashes seen lately, each with the place in the ring that stands for it. */
   private readonly cache = new Map<string, number>();
   /** The hashes in the cache in the order they came, as a ring once it is full: the oldest is at cacheHead. */
@@ -94,7 +99,7 @@ export class Mempool extends EventEmitter<{ tx: [hash: Uint8Array, tx: Uint8Arra
   /**
    * Admit up to this many transactions from now on (never more than maxTxs), and the same share of maxBytes. The
    * memory guard lowers it as the heap fills, since every pooled transaction holds its bytes and its writes in the
-   * pending state. What the pool holds above the new limits is put out, the newest first, as soon as the pass that
+   * pending state. What the pool holds above the new limits is put out, the lowest fee for each byte first, as soon as the pass that
    * may be running is done (update), and the pending state rebuilt without it: a chain that has stopped committing
    * is where the memory is needed most. `evicted` is emitted with how many went.
    */
@@ -230,13 +235,20 @@ export class Mempool extends EventEmitter<{ tx: [hash: Uint8Array, tx: Uint8Arra
     // once the check has returned, and without the place a second check could be admitted to the same last one,
     // applied to the pending state and then refused as full with its writes left there.
     let holdsPlace = false;
-    let refused: 'paused' | 'full' | null = null;
+    let refused: 'paused' | 'full' | 'passing' | null = null;
     const admit = () => {
       if (this.pausedReason !== null) {
         refused = 'paused';
         return this.pausedReason;
       }
       if (holdsPlace) return null;
+      // A pass over the pool is waiting or under way: applied now, the transaction would be in the pending state
+      // ahead of older ones not checked again yet, which might then pass on what it brought and fail in a block,
+      // where they come first. It is checked again when the pass is done.
+      if (this.passing) {
+        refused = 'passing';
+        return 'the pool is being checked again';
+      }
       if (!this.room(tx.length)) {
         refused = 'full';
         return this.fullReason;
@@ -258,7 +270,12 @@ export class Mempool extends EventEmitter<{ tx: [hash: Uint8Array, tx: Uint8Arra
     try {
       let res: Awaited<ReturnType<Application['checkTx']>>;
       try {
-        res = await this.app.checkTx(tx, { admit });
+        do {
+          // Passes always end, and `passing` is down before the promise of the last one resolves.
+          while (this.passing) await this.settling;
+          refused = null;
+          res = await this.app.checkTx(tx, { admit });
+        } while (refused === 'passing');
       } catch (e) {
         this.forget(key); // nothing was decided about it; the next submission checks again
         throw e;
@@ -282,6 +299,7 @@ export class Mempool extends EventEmitter<{ tx: [hash: Uint8Array, tx: Uint8Arra
       // Checked twice at once (the cache had let go of it, or holds nothing): it is pooled once and counted once.
       if (this.txs.has(key)) return { status: 'seen', hash };
       this.txs.set(key, tx);
+      if (res.fee !== undefined && res.fee > 0n) this.fees.set(key, res.fee);
       this.pooledBytes += tx.length;
       this.emit('tx', hash, tx, source);
       // The limits may have been lowered while it held its place, with the pool not yet above them for a pass to start.
@@ -309,6 +327,7 @@ export class Mempool extends EventEmitter<{ tx: [hash: Uint8Array, tx: Uint8Arra
     const tx = this.txs.get(key);
     if (tx === undefined) return;
     this.txs.delete(key);
+    this.fees.delete(key);
     this.pooledBytes -= tx.length;
   }
 
@@ -316,8 +335,10 @@ export class Mempool extends EventEmitter<{ tx: [hash: Uint8Array, tx: Uint8Arra
    * Called after a block commits, and when the limits are lowered: drop what was included, put out what the limits
    * no longer have room for, re-check what remains. One pass runs at a time.
    *
-   * The pool is above its limits only after they were lowered. The oldest stay, as they are the next a block takes;
-   * the ones put out are forgotten, so they are checked again when they come again. Returns how many were put out.
+   * The pool is above its limits only after they were lowered. The transactions that pay least for each byte go
+   * first, and of those that pay the same the newest, as the oldest are the next a block takes. The ones put out are
+   * forgotten, so they are checked again when they come again. Returns how many were put out. One that spent what
+   * a transaction put out had brought fails the re-check and leaves with it, uncounted.
    *
    * The application begins its pending state again before the re-check, whether anything was put out or not. After
    * a block it did so itself, but a transaction checked since then is in that state already, and checked there a
@@ -330,6 +351,18 @@ export class Mempool extends EventEmitter<{ tx: [hash: Uint8Array, tx: Uint8Arra
   }
 
   private async settle(committed: Uint8Array[], begun?: () => void): Promise<number> {
+    // From here to the end of the pass no check is admitted (addTx): the ones that hold a place already finish,
+    // so a stream of them cannot keep the pass waiting, and none is applied between two re-checks.
+    this.passing = true;
+    try {
+      return await this.pass(committed, begun);
+    } finally {
+      this.passing = false;
+    }
+  }
+  private passing = false;
+
+  private async pass(committed: Uint8Array[], begun?: () => void): Promise<number> {
     // A check that holds a place has applied its transaction to the pending state and not pooled it yet. Begun
     // again now, that state would lose it, and the pool would then hold a transaction the checks after it are not
     // judged against. So the pass waits for those checks; from here to the first re-check nothing else runs, and
@@ -339,16 +372,16 @@ export class Mempool extends EventEmitter<{ tx: [hash: Uint8Array, tx: Uint8Arra
     for (const tx of committed) this.drop(toHex(txHash(tx)));
     let evicted = 0;
     if (this.over) {
-      let count = 0;
-      let bytes = 0;
-      let over = false;
-      for (const [key, tx] of [...this.txs]) {
-        over ||= count + 1 > this.limit || bytes + tx.length > this.byteLimit;
-        if (!over) {
-          count++;
-          bytes += tx.length;
-          continue;
-        }
+      // Fee for each byte, compared without dividing: a.fee / a.length < b.fee / b.length. The sort is stable and
+      // starts from the newest, so equal payers leave newest first.
+      const held = [...this.txs].reverse().map(([key, tx]) => ({ key, fee: this.fees.get(key) ?? 0n, length: BigInt(tx.length) }));
+      held.sort((a, b) => {
+        const left = a.fee * b.length;
+        const right = b.fee * a.length;
+        return left < right ? -1 : left > right ? 1 : 0;
+      });
+      for (const { key } of held) {
+        if (!this.over) break;
         this.drop(key);
         this.forget(key);
         evicted++;
@@ -358,6 +391,9 @@ export class Mempool extends EventEmitter<{ tx: [hash: Uint8Array, tx: Uint8Arra
     for (const [key, tx] of [...this.txs]) {
       const res = await this.app.checkTx(tx);
       if (!res.ok) this.drop(key);
+      // What it pays may follow from the state, for an application that reckons it so.
+      else if (res.fee !== undefined && res.fee > 0n) this.fees.set(key, res.fee);
+      else this.fees.delete(key);
     }
     return evicted;
   }

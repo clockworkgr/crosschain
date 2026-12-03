@@ -41,7 +41,7 @@ README.md puts numbers on the disk side: a 500-transfer block commits in 9.9 ms 
 
 ### What the block store keeps
 
-Blocks and their commits by height, so the chain can be replayed and served; a hash-to-height index, so a block can be found by hash; chain state (the current height, hashes and validator sets around it); validator sets by hash and by the height they sign; the lowest height held; a transaction index by hash with the outcome; the execution results of each block; and, on a node that joined by state sync, headers kept without their block for the heights below its lowest block, as far back as evidence may reach, with the lowest such height.
+Blocks and their commits by height, so the chain can be replayed and served; a hash-to-height index, so a block can be found by hash; chain state (the current height, hashes and validator sets around it); validator sets by hash and by the height they sign; the lowest height held; a transaction index by hash with the outcome; the execution results of each block; a marker for each block that carries evidence, so a node that starts can find those blocks without reading every block; and, on a node that joined by state sync, headers kept without their block for the heights below its lowest block, as far back as evidence may reach, with the lowest such height.
 
 Validator sets are stored by hash rather than only by height because they rarely change and each one can be large: 1,313 bytes of tagged public key per validator on an ML-DSA-44 chain, which the header of `src/store/blockstore.ts` rounds to 1.3 KB (34 bytes on a secp256k1 chain, where the sets are small but the reasoning is the same). A header names its set by hash, so the set that signed any past height is two lookups away, which is what evidence verification needs. A set by hash is removed once pruning has left no header that names it and the chain state does not hold it either ([chapter 5](05-mempool-executor.md)). Sets are also stored by the height they sign, with proposer priorities, because a node that joins by state sync must continue consensus with the exact priorities the chain had (RPC-SYNC-PROOFS.md, sections 1 and 4.2); the hash excludes priorities, so the by-hash copy cannot supply them. The same record answers the executor's `validatorSetAtHeight` for a past height ([chapter 5](05-mempool-executor.md)), which asks by height first and by hash only when that record is gone: the copy by hash is written again whenever a later height has the same set, so its proposer is a later height's. The executor's `hasProposerAt(h)` says whether the record of the height answers, and where only the copy by hash does the RPC's `validators` method gives `proposer: null` ([chapter 12](12-rpc.md)).
 
@@ -428,7 +428,7 @@ Purpose: the chain's persistent records on a `KvStore`.
 Exports:
 
 - `interface TxLocation { height; index; ok: boolean | null; error }`: where a transaction landed. `ok` is null for a block stored without executing it here (a backfilled block).
-- `interface BlockStore`: `loadBlock`, `saveBlock`, `heightOf`, `txLocation` and `txLocations`, `loadResults`, `loadState`, `saveState`, `loadValidatorSet`, `saveValidatorSet`, `deleteValidatorSet`, `loadValidatorsAt`, `saveValidatorsAt`, `lowestHeight`, `setLowestHeight`, the header records `loadHeader`, `saveHeader`, `deleteHeader`, `lowestHeaderHeight` and `setLowestHeaderHeight`, `deleteBlock`, and `batch(fn)`, which runs several saves as one store transaction "so a crash leaves all or none of them".
+- `interface BlockStore`: `loadBlock`, `saveBlock`, `heightOf`, `txLocation` and `txLocations`, `loadResults`, `loadState`, `saveState`, `loadValidatorSet`, `saveValidatorSet`, `deleteValidatorSet`, `loadValidatorsAt`, `saveValidatorsAt`, `lowestHeight`, `setLowestHeight`, the header records `loadHeader`, `saveHeader`, `deleteHeader`, `lowestHeaderHeight` and `setLowestHeaderHeight`, `deleteBlock`, `evidenceHeights`, and `batch(fn)`, which runs several saves as one store transaction "so a crash leaves all or none of them".
 - `class KvBlockStore implements BlockStore` over any `KvStore`.
 - `class MemoryBlockStore extends KvBlockStore`: the same on a fresh `MemoryKv`.
 
@@ -441,6 +441,9 @@ const blockKey = (h: bigint) => key((k) => k.u8(0x62).u64(h));
 const hashKey = (hash: Uint8Array) => key((k) => k.u8(0x68).fixed(hash));
 const valsetKey = (hash: Uint8Array) => key((k) => k.u8(0x76).fixed(hash));
 const valsetAtKey = (height: bigint) => key((k) => k.u8(0x56).u64(height));
+/** Set for a block that carries evidence, and removed with the block. */
+const EVIDENCE_PREFIX = Uint8Array.of(0x65);
+const evidenceAtKey = (height: bigint) => key((k) => k.u8(0x65).u64(height));
 /**
  * How many blocks share a segment of the transaction index. An index keyed by the hash alone puts every
  * transaction of a block on a page of its own once the index is large, and a block's write grows with the chain
@@ -499,7 +502,7 @@ const headerKey = (h: bigint) => key((k) => k.u8(0x48).u64(h));
 const LOWEST_HEADER_KEY = key((k) => k.u8(0x4c));
 ```
 
-In ASCII: `'s'` state, `'l'` lowest height, `'b'` block by height, `'h'` height by block hash, `'v'` validator set by hash, `'V'` validator set by the height it signs, `'x'` transaction location by segment, hash and height, `'y'` the same entries once they have moved into larger segments (the level's number, the segment, hash and height), `'m'` and a level's number where that move stands, `'M'` the highest block saved with its results, `'T'` the layout of that index (`'t'` held it before it was kept in segments), `'r'` results by height, `'H'` a header kept without its block, `'L'` the lowest height with such a header. Because heights are big-endian u64, the blocks sort by height and a range over `'b'` walks the chain in order. The prefixes are the same letters the application store uses for different things (`'h'` is a block hash here and a history version there); that is fine because the two live in different named stores.
+In ASCII: `'s'` state, `'l'` lowest height, `'b'` block by height, `'h'` height by block hash, `'v'` validator set by hash, `'V'` validator set by the height it signs, `'e'` the mark of a block that carries evidence, by height, `'x'` transaction location by segment, hash and height, `'y'` the same entries once they have moved into larger segments (the level's number, the segment, hash and height), `'m'` and a level's number where that move stands, `'M'` the highest block saved with its results, `'T'` the layout of that index (`'t'` held it before it was kept in segments), `'r'` results by height, `'H'` a header kept without its block, `'L'` the lowest height with such a header. Because heights are big-endian u64, the blocks sort by height and a range over `'b'` walks the chain in order. The prefixes are the same letters the application store uses for different things (`'h'` is a block hash here and a history version there); that is fine because the two live in different named stores.
 
 Every save goes through a private `write` that either joins a batch in progress or opens its own transaction:
 
@@ -567,7 +570,7 @@ A block and its commit are stored as one value, the block's encoding followed by
   }
 ```
 
-`saveBlock(block, commit, results?)` writes, through `write`, the block, its hash index entry, and, depending on the third argument, the transaction index: with an array of results the transactions are indexed with their outcomes; with `null` they are indexed as not executed here (backfill); with the argument left out the index is not touched, which is how the executor stores a fuller commit for a block it already applied (review finding 21: a precommit that arrives while the block is being executed used to be lost from the stored commit, so the next block could penalise its signer as absent).
+`saveBlock(block, commit, results?)` writes, through `write`, the block, its hash index entry, a mark under `'e'` if the block carries evidence (`evidenceAtKey`, whose value is the height again), and, depending on the third argument, the transaction index: with an array of results the transactions are indexed with their outcomes; with `null` they are indexed as not executed here (backfill); with the argument left out the index is not touched, which is how the executor stores a fuller commit for a block it already applied (review finding 21: a precommit that arrives while the block is being executed used to be lost from the stored commit, so the next block could penalise its signer as absent).
 
 ```ts
       if (results !== undefined) {
@@ -892,7 +895,7 @@ The rest are one-key reads and writes: `heightOf(hash)`, `loadState` / `saveStat
   }
 ```
 
-Setting the marker to `null` deletes the key, which is what header pruning does once the last record is older than the evidence window and what backfill does once a block has replaced the record the marker pointed at. `deleteBlock(height)` is what retention and pruning use; it loads the block first so it can remove the hash index entry and the block's transaction entries at level 0 in the same transaction, with the block's results and the validator set stored for its height:
+Setting the marker to `null` deletes the key, which is what header pruning does once the last record is older than the evidence window and what backfill does once a block has replaced the record the marker pointed at. `deleteBlock(height)` is what retention and pruning use; it loads the block first so it can remove the hash index entry and the block's transaction entries at level 0 in the same transaction, with the block's results, the validator set stored for its height and its evidence mark:
 
 ```ts
   deleteBlock(height: bigint): void {
@@ -906,10 +909,19 @@ Setting the marker to `null` deletes the key, which is what header pruning does 
       // without the block the record answers nothing. Sets by hash are the executor's to remove, once no header
       // still held names them.
       w.del(valsetAtKey(height));
+      w.del(evidenceAtKey(height));
       for (const tx of stored.block.txs) w.del(txKey(txHash(tx), height));
     });
   }
+
+  evidenceHeights(): bigint[] {
+    const heights: bigint[] = [];
+    for (const [, v] of this.kv.range(EVIDENCE_PREFIX, prefixEnd(EVIDENCE_PREFIX))) heights.push(decode(v, (r) => r.u64()));
+    return heights;
+  }
 ```
+
+`evidenceHeights()` is one range over the `'e'` prefix and returns the heights of the blocks held that carry evidence, lowest first, since the keys are big-endian heights. The evidence pool is in memory and forgets, when the node stops, which offences the chain has already punished; the node tells it again at its start (`knowCommittedEvidence`, [chapter 8](08-node.md)). Without the marks that meant reading blocks to see whether they held any, and the node read only the last 16, so a proof committed further back was unknown to the pool after a restart and could be pooled and proposed a second time. Evidence is rare, so the marks are few, and the node reads exactly the marked blocks, however far back they lie. The mark is written by every `saveBlock`, a backfilled block's included, in the same write as the block, and deleted by `deleteBlock` with it, so the list never names a block the store no longer holds. Blocks are held for as long as evidence may reach back (retention never enters the evidence window), which is as long as the pool itself would have remembered what they carried.
 
 Deleting a block removes that block's index entries only: a transaction that is also in another block still held keeps its entry there. It removes them where blocks write them, at level 0. Copies of them that have moved into a larger segment stay until that segment lies wholly below the lowest height (`mergeTxLevel` above); `txLocations` passes over a copy whose block is no longer held. The validator set stored by height (`'V'`) goes with the block of that height: it is what a peer joining at a snapshot of that height is served, and such a join needs the block too, so the record answers nothing once the block is gone. The sets of the heights still held stay, as do the two the executor has stored ahead of the latest block. Sets by hash (`'v'`), one per distinct set, are not deleted here: headers still held name them, which is what evidence at any retained height needs. They are the executor's to remove. After a pruning pass it looks for each set the removed heights carried among the headers still held and in the current state, and calls **`deleteValidatorSet(hash)`**, a single `del` of the `'v'` key, for one that nothing names (`pruneValidatorSets`, [chapter 5](05-mempool-executor.md)). The store does not check the condition itself; the interface says so: "the caller has found that no header still held and no state names it". A store pruned by an earlier build keeps the by-height records of the blocks that build deleted, below its lowest block, since `deleteBlock` returns at once for a height whose block is already gone.
 
@@ -969,6 +981,8 @@ The file is either the old content or the new content, never a mix: the data goe
 
 `test/app.test.ts`, "restarts from the store with the same app hash and keeps producing the same hashes": the application on a `MemoryKv` is reopened from it, serves the same app hash and the same proofs, and after the window slides the history keys under prefix `0x68` are exactly versions 4 to 7, showing that commit deletes the record that left the window. `test/genesis.test.ts` reopens an application from a `MemoryKv` and checks the app hash matches an inline genesis.
 
+`test/recovery.test.ts`, "a node restarted from disk still holds what the proposers of the last heights signed, and reports one that signed another", reads the marks on a node restarted from LMDB: `evidenceHeights()` names one block, the one that carries the `duplicateProposal`, and the pool counts one proof as committed. The same block saved to a `MemoryBlockStore` gives the same list, and after `deleteBlock` an empty one.
+
 The remaining block store methods (state, validator sets by hash and by height, lowest height, the header records, deletion) are covered indirectly by the engine, recovery, sync and network suites of [chapter 15](15-tests.md), which restart nodes and prune blocks on these stores; `test/sync.test.ts` reads the header records of a state-synced node back (`lowestHeaderHeight` is 1, header 7 equals a validator's, and both are gone once backfill reached genesis). `test/review.test.ts`, "persists a decided height to the chain store in one transaction", builds a `KvEnv` by hand whose `transaction` just runs its callback, which is all the executor's commit path asks of it. The LMDB path under load is measured rather than tested: the figures in README.md quoted above.
 
 ## Limitations and ideas
@@ -979,6 +993,7 @@ The remaining block store methods (state, validator sets by hash and by height, 
 - `batch` is per `KvBlockStore` and therefore per named store. What makes a block and the application's commit one transaction is `KvEnv.transaction` around both, which the executor uses only when the node created the application on its own environment's `app` store. An application handed to the node commits in a separate transaction, or outside LMDB altogether, so a crash between the block store's batch and `app.commit` is still possible there and is still repaired by replay, as DESIGN.md section 4 describes.
 - A transaction that encloses an asynchronous `commit()` holds only what the application wrote before its first `await`; nothing checks that an application in the environment's store keeps to that, and one that does not silently pays the second flush. A `commit()` that fails after an `await` rejects its promise and does not abort the transaction, so the block is stored without the application's writes and the node relies on the replay at restart. After a commit that did abort the transaction the application still holds the block in memory while the store does not, and the node has to be restarted.
 - The by-height records of blocks deleted before those records went with their blocks stay in a store pruned by an earlier build, and so do the sets by hash that only those blocks named: the executor considers a set by hash only when a pass removes a height that carried it.
+- A block saved before the evidence marks existed has none, and nothing writes them afterwards: such a data directory is not migrated (the chain is prerelease), and a node on it does not tell its pool of the evidence those blocks carried. A node that joined by state sync holds headers and not blocks below its snapshot, so it has no marks there either until backfill stores the blocks; backfill marks each block it saves and tells the pool at once what it carries ([chapter 7](07-sync.md)). With backfill off, or below where it has reached, the node does not know what evidence was committed there.
 - There is no compaction or map-size management beyond lmdb-js's defaults.
 
 Exercises:

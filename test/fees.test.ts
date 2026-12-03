@@ -133,7 +133,7 @@ describe('fee schedule', () => {
     const pool = app.dynamic().communityPool;
     const priced = withFees([transfer(T(1))], app.feeSchedule())[0] as Operation & { type: 'transfer' };
     expect((await app.checkTx(rawTx(app, [{ ...priced, fee: 99n }]))).error).toMatch(/operation 0 states a fee of 99, the schedule requires 100/);
-    expect(await app.checkTx(rawTx(app, [{ ...priced, fee: 100n }]))).toEqual({ ok: true });
+    expect(await app.checkTx(rawTx(app, [{ ...priced, fee: 100n }]))).toEqual({ ok: true, fee: 100n });
     // Paying more is allowed and the stated amount is what moves (BitShares charges op.fee in full).
     const r = await block(app, [rawTx(app, [{ ...priced, fee: 100n }]), rawTx(app, [{ ...priced, fee: 1000n }, { ...priced, fee: 250n }])]);
     expect(r.txResults.map((t) => t.ok)).toEqual([true, true]);

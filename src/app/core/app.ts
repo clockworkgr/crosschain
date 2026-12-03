@@ -431,7 +431,10 @@ export class CoreApp implements Application {
     if (refused !== null) return { ok: false, error: refused };
     if (this.failed) return { ok: false, error: this.failed };
     const r = this.applyChecked(d.tx, d.txId, signed, this.lastTime, this.height + 1n, this.pending !== null, false);
-    return r.ok ? { ok: true } : { ok: false, error: r.error };
+    if (!r.ok) return { ok: false, error: r.error };
+    let fee = 0n;
+    for (const op of d.tx.operations) fee += op.fee;
+    return { ok: true, fee };
   }
 
   async finalizeBlock(req: FinalizeBlockRequest): Promise<FinalizeBlockResult> {

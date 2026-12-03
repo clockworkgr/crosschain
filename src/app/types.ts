@@ -25,6 +25,11 @@ export interface CheckTxOptions {
 export interface CheckTxResult {
   ok: boolean;
   error?: string;
+  /**
+   * What the transaction pays in fees, for one that passed. The mempool reads nothing else of a transaction: when
+   * it holds more than it has room for, the ones that pay least for each byte go first. Left out, it counts as zero.
+   */
+  fee?: bigint;
 }
 
 export interface TxResult {

@@ -82,6 +82,11 @@ export interface BlockStore {
   setLowestHeaderHeight(height: bigint | null): void;
   /** Remove a block with its hash and transaction index entries, its results and the validator set stored for its height. */
   deleteBlock(height: bigint): void;
+  /**
+   * The heights of the blocks held that carry evidence, lowest first. A node that starts reads those blocks to
+   * know which offences the chain has already punished, without reading every block evidence may still reach.
+   */
+  evidenceHeights(): bigint[];
   /** Run several saves as one store transaction, so a crash leaves all or none of them. */
   batch(fn: () => void): void;
 }
@@ -92,6 +97,9 @@ const blockKey = (h: bigint) => key((k) => k.u8(0x62).u64(h));
 const hashKey = (hash: Uint8Array) => key((k) => k.u8(0x68).fixed(hash));
 const valsetKey = (hash: Uint8Array) => key((k) => k.u8(0x76).fixed(hash));
 const valsetAtKey = (height: bigint) => key((k) => k.u8(0x56).u64(height));
+/** Set for a block that carries evidence, and removed with the block. */
+const EVIDENCE_PREFIX = Uint8Array.of(0x65);
+const evidenceAtKey = (height: bigint) => key((k) => k.u8(0x65).u64(height));
 /**
  * How many blocks share a segment of the transaction index. An index keyed by the hash alone puts every
  * transaction of a block on a page of its own once the index is large, and a block's write grows with the chain
@@ -230,6 +238,7 @@ export class KvBlockStore implements BlockStore {
         }),
       );
       w.put(hashKey(blockHash(block)), encode((wr) => wr.u64(h)));
+      if (block.evidence.length > 0) w.put(evidenceAtKey(h), encode((wr) => wr.u64(h)));
       if (results !== undefined) {
         // A transaction repeated in one block is indexed once: at the first position it succeeded at, or at its
         // first position when it succeeded nowhere (or the block was stored without executing it).
@@ -498,8 +507,15 @@ export class KvBlockStore implements BlockStore {
       // without the block the record answers nothing. Sets by hash are the executor's to remove, once no header
       // still held names them.
       w.del(valsetAtKey(height));
+      w.del(evidenceAtKey(height));
       for (const tx of stored.block.txs) w.del(txKey(txHash(tx), height));
     });
+  }
+
+  evidenceHeights(): bigint[] {
+    const heights: bigint[] = [];
+    for (const [, v] of this.kv.range(EVIDENCE_PREFIX, prefixEnd(EVIDENCE_PREFIX))) heights.push(decode(v, (r) => r.u64()));
+    return heights;
   }
 
   loadValidatorSet(hash: Uint8Array): ValidatorSet | null {

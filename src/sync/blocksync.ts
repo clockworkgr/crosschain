@@ -34,6 +34,8 @@ import type { ValidatorSet } from '../types/validator.ts';
 import type { Logger } from '../util/log.ts';
 
 export interface BlockSyncDeps {
+  /** Told of the evidence in an old block fetched behind a state-sync join, which no executor applied here. */
+  evidenceCommitted?(evidence: Block['evidence']): void;
   chainId: string;
   getState(): ChainState;
   applyBlock(block: Block, commit: Commit): Promise<void>;
@@ -393,6 +395,8 @@ export class BlockSync {
         return;
       }
       this.d.store.saveBlock(m.block, m.commit, null);
+      // The chain has punished what this block carries: the pool must not take it in as new.
+      if (m.block.evidence.length > 0) this.d.evidenceCommitted?.(m.block.evidence);
       this.d.store.setLowestHeight(height);
       // The header kept alone for this height (a state-sync join fetched it) is now redundant; when it was the
       // highest one left, none remain.

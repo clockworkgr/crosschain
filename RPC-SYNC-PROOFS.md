@@ -852,7 +852,7 @@ peers catches up a node started some 45 blocks late, and a node retaining ten
 blocks prunes behind that window (with the evidence window switched off, since it
 would otherwise keep every block); evidence created on one node reaches a proposer
 that never saw the votes; a node with +2/3 precommits and no proposal decides the
-height from a fetched block. `test/review5-net.test.ts` (23 cases) covers the peer
+height from a fetched block. `test/review5-net.test.ts` (24 cases) covers the peer
 layer (one success per outbound dial, a refused connection left open for the
 rejection to leave, nothing sent on a connection that opened after a stop and no
 refused connection or timer left behind, no wait on a connection that closed

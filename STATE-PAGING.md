@@ -819,8 +819,8 @@ As built (`src/node/node.ts`, `onMemoryLevel`):
   dial like the others (`Node.MEMPOOL_SHARE`, `Mempool.setLimit`): the pool admits up to
   its whole limit at `ok`, half of it at `warn`, a tenth at `pressure` and nothing at
   `critical` (10,000, 5,000, 1,000 and 0 transactions at the default, and the same shares of
-  its 64 MiB of transaction bytes). Lowering the limit takes nothing out at once: what
-  the pool holds above it is put out at the next commit, the newest first, and admission
+  its 64 MiB of transaction bytes). Lowering the limit puts out at once what the pool
+  holds above it, the transactions that pay least for each byte first, and admission
   begins again as soon as the pool is below the limit, so under pressure the node goes on
   admitting at the rate its blocks take transactions out. A transaction refused at a
   lowered limit gets the status `full` with an error that says the limit is lowered; the
